@@ -12,7 +12,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/IPO/AlwaysInliner.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/InlineAdvisor.h"
@@ -21,15 +24,32 @@
 #include "llvm/Analysis/ProfileSummaryInfo.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/Comdat.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Module.h"
 #include "llvm/InitializePasses.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/Debug.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
 using namespace llvm;
 
 #define DEBUG_TYPE "inline"
+
+STATISTIC(NumEarlySoleCallInlined,
+          "Number of sole-call functions early-inlined");
+
+static cl::opt<bool> EnableEarlySingleCallInlining(
+    "enable-early-single-call-inlining", cl::init(true), cl::Hidden,
+    cl::desc("Enable early top-down inlining of loop-free sole-call "
+             "local/likely_module_local functions"));
+
+static cl::opt<unsigned> EarlySingleCallMaxInsts(
+    "early-single-call-max-insts", cl::init(100), cl::Hidden,
+    cl::desc("Maximum pre-CGSCC instruction count for early single-call "
+             "inlining"));
 
 namespace {
 
@@ -296,6 +316,201 @@ PreservedAnalyses AlwaysInlinerPass::run(Module &M,
   PreservedAnalyses PA;
   // We have already invalidated all analyses on modified functions, and
   // cleared the ones of deleted functions.
+  PA.preserve<FunctionAnalysisManagerModuleProxy>();
+  PA.preserveSet<AllAnalysesOn<Function>>();
+  return PA;
+}
+
+static bool hasBackedge(const Function &F) {
+  if (F.empty())
+    return false;
+  SmallDenseMap<const BasicBlock *, uint8_t, 32> State;
+  SmallVector<std::pair<const BasicBlock *, const_succ_iterator>, 16> Stack;
+  const BasicBlock *Entry = &F.getEntryBlock();
+  State[Entry] = 1;
+  Stack.push_back({Entry, succ_begin(Entry)});
+  while (!Stack.empty()) {
+    const BasicBlock *BB = Stack.back().first;
+    const_succ_iterator &It = Stack.back().second;
+    if (It == succ_end(BB)) {
+      State[BB] = 2;
+      Stack.pop_back();
+      continue;
+    }
+    const BasicBlock *Succ = *It++;
+    uint8_t &S = State[Succ];
+    if (S == 1)
+      return true;
+    if (S == 0) {
+      S = 1;
+      Stack.push_back({Succ, succ_begin(Succ)});
+    }
+  }
+  return false;
+}
+
+static bool
+isEligibleSoleCallTarget(Function &Callee,
+                         SmallDenseMap<const Function *, bool, 64> &LoopCache) {
+  if (Callee.isDeclaration() || Callee.isPresplitCoroutine() ||
+      Callee.isNoInline() || Callee.hasFnAttribute(Attribute::Cold))
+    return false;
+  bool Local = Callee.hasLinkOnceODRLinkage() &&
+               Callee.hasFnAttribute(Attribute::LikelyModuleLocal);
+  if (!Local)
+    return false;
+  Callee.removeDeadConstantUsers();
+  if (!Callee.hasOneUse())
+    return false;
+  auto *CB = dyn_cast<CallBase>(*Callee.user_begin());
+  if (!CB || CB->getCalledFunction() != &Callee || CB->getCaller() == &Callee ||
+      CB->isNoInline() || CB->hasFnAttr(Attribute::Cold))
+    return false;
+  if (Callee.getInstructionCount() > EarlySingleCallMaxInsts)
+    return false;
+  if (!isInlineViable(Callee).isSuccess())
+    return false;
+  auto [It, Inserted] = LoopCache.try_emplace(&Callee, false);
+  if (Inserted)
+    It->second = hasBackedge(Callee);
+  return !It->second;
+}
+
+PreservedAnalyses EarlySingleCallInlinerPass::run(Module &M,
+                                                  ModuleAnalysisManager &MAM) {
+  if (!EnableEarlySingleCallInlining)
+    return PreservedAnalyses::all();
+
+  FunctionAnalysisManager &FAM =
+      MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+  auto GetAssumptionCache = [&](Function &F) -> AssumptionCache & {
+    return FAM.getResult<AssumptionAnalysis>(F);
+  };
+  auto GetAAR = [&](Function &F) -> AAResults & {
+    return FAM.getResult<AAManager>(F);
+  };
+  auto GetTTI = [&](Function &F) -> TargetTransformInfo & {
+    return FAM.getResult<TargetIRAnalysis>(F);
+  };
+  auto GetTLI = [&](Function &F) -> const TargetLibraryInfo & {
+    return FAM.getResult<TargetLibraryAnalysis>(F);
+  };
+  auto &PSI = MAM.getResult<ProfileSummaryAnalysis>(M);
+
+  SmallDenseMap<const Function *, bool, 64> LoopCache;
+  SmallVector<Function *, 64> Roots;
+  SmallPtrSet<const Function *, 32> QueuedRoots;
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    if (!isEligibleSoleCallTarget(F, LoopCache)) {
+      Roots.push_back(&F);
+      QueuedRoots.insert(&F);
+    }
+  }
+
+  bool Changed = false;
+  SmallPtrSet<const Function *, 32> Erased;
+  SmallVector<Function *, 16> InlinedComdatFunctions;
+
+  for (size_t RootIdx = 0; RootIdx < Roots.size(); ++RootIdx) {
+    Function *Root = Roots[RootIdx];
+    if (Erased.contains(Root))
+      continue;
+
+    SmallVector<CallBase *, 16> Worklist;
+    for (BasicBlock &BB : *Root) {
+      for (Instruction &I : BB) {
+        if (auto *CB = dyn_cast<CallBase>(&I)) {
+          Function *Callee = CB->getCalledFunction();
+          if (Callee && !Callee->isDeclaration() && !Callee->isIntrinsic())
+            Worklist.push_back(CB);
+        }
+      }
+    }
+    if (Worklist.empty())
+      continue;
+
+    bool RootModified = false;
+    TargetTransformInfo &RootTTI = GetTTI(*Root);
+    OptimizationRemarkEmitter ORE(Root);
+
+    while (!Worklist.empty()) {
+      CallBase *CB = Worklist.pop_back_val();
+      Function *Callee = CB->getCalledFunction();
+      if (!Callee || Callee == Root || Erased.contains(Callee))
+        continue;
+      if (!isEligibleSoleCallTarget(*Callee, LoopCache))
+        continue;
+
+      std::optional<InlineResult> AttrRes =
+          getAttributeBasedInliningDecision(*CB, Callee, RootTTI, GetTLI);
+      if (AttrRes && !AttrRes->isSuccess()) {
+        if (QueuedRoots.insert(Callee).second)
+          Roots.push_back(Callee);
+        continue;
+      }
+
+      DebugLoc DLoc = CB->getDebugLoc();
+      BasicBlock *Block = CB->getParent();
+      InlineFunctionInfo IFI(GetAssumptionCache, &PSI);
+      InlineResult Res = InlineFunction(*CB, IFI, /*MergeAttributes=*/true,
+                                        &GetAAR(*Callee), InsertLifetime,
+                                        /*TrackInlineHistory=*/false);
+      if (!Res.isSuccess()) {
+        if (QueuedRoots.insert(Callee).second)
+          Roots.push_back(Callee);
+        continue;
+      }
+
+      emitInlinedIntoBasedOnCost(
+          ORE, DLoc, Block, *Callee, *Root,
+          InlineCost::getAlways("early single-call likely_module_local"),
+          /*ForProfileContext=*/false, DEBUG_TYPE);
+      LLVM_DEBUG(dbgs() << "Early-inlining sole-call " << Callee->getName()
+                        << " into " << Root->getName() << "\n");
+
+      RootModified = true;
+      Changed = true;
+      ++NumEarlySoleCallInlined;
+
+      for (CallBase *NewCB : IFI.InlinedCallSites) {
+        Function *NewCallee = NewCB->getCalledFunction();
+        if (NewCallee && !NewCallee->isDeclaration() &&
+            !NewCallee->isIntrinsic())
+          Worklist.push_back(NewCB);
+      }
+
+      Callee->removeDeadConstantUsers();
+      if (Callee->isDefTriviallyDead()) {
+        Erased.insert(Callee);
+        if (Callee->hasLocalLinkage() || !Callee->hasComdat() ||
+            Callee->getComdat()->getUsers().size() == 1) {
+          FAM.clear(*Callee, Callee->getName());
+          M.getFunctionList().erase(Callee);
+        } else {
+          InlinedComdatFunctions.push_back(Callee);
+        }
+      }
+    }
+
+    if (RootModified)
+      FAM.invalidate(*Root, PreservedAnalyses::none());
+  }
+
+  if (!InlinedComdatFunctions.empty()) {
+    filterDeadComdatFunctions(InlinedComdatFunctions);
+    for (Function *F : InlinedComdatFunctions) {
+      FAM.clear(*F, F->getName());
+      M.getFunctionList().erase(F);
+      Changed = true;
+    }
+  }
+
+  if (!Changed)
+    return PreservedAnalyses::all();
+
+  PreservedAnalyses PA;
   PA.preserve<FunctionAnalysisManagerModuleProxy>();
   PA.preserveSet<AllAnalysesOn<Function>>();
   return PA;

@@ -40,6 +40,19 @@ public:
   LLVM_ABI PreservedAnalyses run(Module &M, ModuleAnalysisManager &);
 };
 
+/// Top-down early inliner for small loop-free sole-call likely_module_local
+/// functions before CGSCC simplification.
+class EarlySingleCallInlinerPass
+    : public OptionalPassInfoMixin<EarlySingleCallInlinerPass> {
+  bool InsertLifetime;
+
+public:
+  EarlySingleCallInlinerPass(bool InsertLifetime = true)
+      : InsertLifetime(InsertLifetime) {}
+
+  LLVM_ABI PreservedAnalyses run(Module &M, ModuleAnalysisManager &);
+};
+
 /// Create a legacy pass manager instance of a pass to inline and remove
 /// functions marked as "always_inline".
 LLVM_ABI Pass *createAlwaysInlinerLegacyPass(bool InsertLifetime = true);

@@ -1221,6 +1221,7 @@ ModulePassManager PassBuilder::buildModuleSimplificationPipeline(
     MPM.addPass(PGOForceFunctionAttrsPass(PGOOpt->ColdOptType));
 
   MPM.addPass(AlwaysInlinerPass(/*InsertLifetimeIntrinsics=*/true));
+  MPM.addPass(EarlySingleCallInlinerPass(/*InsertLifetime=*/true));
 
   if (Opts.enable_module_inliner)
     MPM.addPass(buildModuleInlinerPipeline(Level, Phase));
