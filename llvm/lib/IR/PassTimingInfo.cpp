@@ -240,7 +240,8 @@ LLVM_DUMP_METHOD void TimePassesHandler::dump() const {
 static bool shouldIgnorePass(StringRef PassID) {
   return isSpecialPass(PassID,
                        {"PassManager", "PassAdaptor", "AnalysisManagerProxy",
-                        "ModuleInlinerWrapperPass", "DevirtSCCRepeatedPass"});
+                        "ModuleInlinerWrapperPass", "DevirtSCCRepeatedPass",
+                        "DeferredFunctionSimplificationPass"});
 }
 
 void TimePassesHandler::startPassTimer(StringRef PassID) {

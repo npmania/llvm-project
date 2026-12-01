@@ -17,18 +17,24 @@
 #include "llvm/ADT/Statistic.h"
 #include "llvm/ADT/iterator_range.h"
 #include "llvm/Analysis/LazyCallGraph.h"
+#include "llvm/IR/Comdat.h"
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/InstIterator.h"
+#include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instruction.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/PassManagerImpl.h"
 #include "llvm/IR/ValueHandle.h"
+#include "llvm/IR/ValueMap.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cassert>
+#include <iterator>
+#include <memory>
 #include <optional>
 
 #define DEBUG_TYPE "cgscc"
@@ -36,11 +42,16 @@
 using namespace llvm;
 
 STATISTIC(LargestCGSCC, "Number of functions in the largest SCC");
+STATISTIC(NumDeferredFSP,
+          "Number of functions whose CGSCC simplification was deferred");
+STATISTIC(NumDeferredFallbackFSP,
+          "Number of deferred functions simplified in post-CGSCC fallback");
 
 // Explicit template instantiations and specialization definitions for core
 // template typedefs.
 namespace llvm {
 AnalysisKey ShouldNotRunFunctionPassesAnalysis::Key;
+AnalysisKey DeferredSimplificationAnalysis::Key;
 
 // Explicit instantiations for the core proxy templates.
 template class LLVM_EXPORT_TEMPLATE AllAnalysesOn<LazyCallGraph::SCC>;
@@ -506,6 +517,162 @@ PreservedAnalyses DevirtSCCRepeatedPass::run(LazyCallGraph::SCC &InitialC,
   return PA;
 }
 
+static bool hasMultipleBasicBlocks(const Function &F) {
+  return !F.empty() && std::next(F.begin()) != F.end();
+}
+
+struct DeferredSimplificationAnalysis::Result::State {
+  struct FunctionState {
+    bool UnsimplifiedCFG = false;
+    bool Deferred = false;
+  };
+
+  struct ValueMapConfigT : ValueMapConfig<const Value *> {
+    enum { FollowRAUW = false };
+    using ExtraData = State *;
+
+    static void onDelete(State *S, const Value *Old) {
+      auto It = S->Functions.find(Old);
+      if (It != S->Functions.end() && It->second.Deferred)
+        --S->NumDeferred;
+    }
+  };
+
+  ValueMap<const Value *, FunctionState, ValueMapConfigT> Functions;
+  unsigned NumDeferred = 0;
+
+  State() : Functions(this, /*NumInitBuckets=*/16) {}
+};
+
+DeferredSimplificationAnalysis::Result::Result() = default;
+DeferredSimplificationAnalysis::Result::Result(std::unique_ptr<State> Impl)
+    : Impl(std::move(Impl)) {}
+DeferredSimplificationAnalysis::Result::Result(Result &&Arg) noexcept = default;
+DeferredSimplificationAnalysis::Result &
+DeferredSimplificationAnalysis::Result::operator=(Result &&RHS) noexcept =
+    default;
+DeferredSimplificationAnalysis::Result::~Result() = default;
+
+bool DeferredSimplificationAnalysis::Result::hasUnsimplifiedCFG(
+    const Function &F) const {
+  if (!Impl)
+    return hasMultipleBasicBlocks(F);
+  auto It = Impl->Functions.find(&F);
+  return It != Impl->Functions.end() ? It->second.UnsimplifiedCFG
+                                     : hasMultipleBasicBlocks(F);
+}
+
+void DeferredSimplificationAnalysis::Result::recordInitialCFG(
+    const Function &F) {
+  if (!Impl)
+    return;
+  Impl->Functions.insert(
+      {&F, State::FunctionState{hasMultipleBasicBlocks(F), false}});
+}
+
+void DeferredSimplificationAnalysis::Result::recordInline(
+    const Function &Caller, bool CalleeHasUnsimplifiedCFG) {
+  if (Impl && CalleeHasUnsimplifiedCFG)
+    Impl->Functions[&Caller].UnsimplifiedCFG = true;
+}
+
+void DeferredSimplificationAnalysis::Result::markDeferred(const Function &F) {
+  if (!Impl)
+    return;
+  auto [It, Inserted] =
+      Impl->Functions.insert({&F, State::FunctionState{false, true}});
+  if (Inserted) {
+    ++Impl->NumDeferred;
+  } else if (!It->second.Deferred) {
+    It->second.Deferred = true;
+    ++Impl->NumDeferred;
+  }
+}
+
+void DeferredSimplificationAnalysis::Result::markSimplified(const Function &F) {
+  if (!Impl)
+    return;
+  auto [It, Inserted] =
+      Impl->Functions.insert({&F, State::FunctionState{false, false}});
+  if (!Inserted) {
+    It->second.UnsimplifiedCFG = false;
+    if (It->second.Deferred) {
+      It->second.Deferred = false;
+      --Impl->NumDeferred;
+    }
+  }
+}
+
+bool DeferredSimplificationAnalysis::Result::isDeferred(
+    const Function &F) const {
+  if (!Impl)
+    return false;
+  auto It = Impl->Functions.find(&F);
+  return It != Impl->Functions.end() && It->second.Deferred;
+}
+
+bool DeferredSimplificationAnalysis::Result::hasDeferred() const {
+  return Impl && Impl->NumDeferred > 0;
+}
+
+void DeferredSimplificationAnalysis::Result::eraseFunction(const Function &F) {
+  if (!Impl)
+    return;
+  auto It = Impl->Functions.find(&F);
+  if (It == Impl->Functions.end())
+    return;
+  if (It->second.Deferred)
+    --Impl->NumDeferred;
+  Impl->Functions.erase(It);
+}
+
+DeferredSimplificationAnalysis::Result
+DeferredSimplificationAnalysis::run(Module &M, ModuleAnalysisManager &) {
+  if (!getAnalysisOptions(M).cgscc_defer_single_call_simplification)
+    return Result();
+  for (const Function &F : M) {
+    if (!F.isDeclaration() && F.hasLinkOnceODRLinkage() &&
+        F.hasFnAttribute(Attribute::LikelyModuleLocal))
+      return Result(std::make_unique<Result::State>());
+  }
+  return Result();
+}
+
+static bool shouldDeferSimplification(Function &F, LazyCallGraph::SCC &C,
+                                      LazyCallGraph &CG) {
+  if (C.size() != 1 || F.isPresplitCoroutine() || F.hasOptNone() ||
+      F.hasFnAttribute(Attribute::NoInline) ||
+      F.hasFnAttribute(Attribute::Cold) || CG.isLibFunction(F) ||
+      !F.hasLinkOnceODRLinkage() ||
+      !F.hasFnAttribute(Attribute::LikelyModuleLocal))
+    return false;
+
+  if (F.hasComdat() && F.getComdat()->getUsers().size() > 1)
+    return false;
+
+  Use *LiveUse = nullptr;
+  for (Use &U : F.uses()) {
+    if (auto *Cst = dyn_cast<Constant>(U.getUser())) {
+      if (isa<GlobalValue>(Cst) || Cst->isConstantUsed())
+        return false;
+      continue;
+    }
+    if (LiveUse)
+      return false;
+    LiveUse = &U;
+  }
+  if (!LiveUse)
+    return false;
+
+  auto *CB = dyn_cast<CallBase>(LiveUse->getUser());
+  if (!CB || !CB->isCallee(LiveUse) || CB->getCalledFunction() != &F)
+    return false;
+
+  Function *Caller = CB->getCaller();
+  return Caller && Caller != &F && !Caller->hasOptNone() && !CB->isNoInline() &&
+         !CB->hasFnAttr(Attribute::Cold);
+}
+
 PreservedAnalyses CGSCCToFunctionPassAdaptor::run(LazyCallGraph::SCC &C,
                                                   CGSCCAnalysisManager &AM,
                                                   LazyCallGraph &CG,
@@ -513,6 +680,15 @@ PreservedAnalyses CGSCCToFunctionPassAdaptor::run(LazyCallGraph::SCC &C,
   // Setup the function analysis manager from its proxy.
   FunctionAnalysisManager &FAM =
       AM.getResult<FunctionAnalysisManagerCGSCCProxy>(C, CG).getManager();
+
+  DeferredSimplificationAnalysis::Result *DS = nullptr;
+  if (NoRerun && C.size() > 0) {
+    DS = AM.getResult<ModuleAnalysisManagerCGSCCProxy>(C, CG)
+             .getCachedResult<DeferredSimplificationAnalysis>(
+                 *C.begin()->getFunction().getParent());
+    if (DS && !DS->isEnabled())
+      DS = nullptr;
+  }
 
   SmallVector<LazyCallGraph::Node *, 4> Nodes(llvm::make_pointer_range(C));
 
@@ -533,8 +709,19 @@ PreservedAnalyses CGSCCToFunctionPassAdaptor::run(LazyCallGraph::SCC &C,
 
     Function &F = N->getFunction();
 
-    if (NoRerun && FAM.getCachedResult<ShouldNotRunFunctionPassesAnalysis>(F))
+    bool WasDeferred = DS && DS->isDeferred(F);
+    if (NoRerun && !WasDeferred &&
+        FAM.getCachedResult<ShouldNotRunFunctionPassesAnalysis>(F))
       continue;
+
+    if (NoRerun && DS && shouldDeferSimplification(F, *CurrentC, CG) &&
+        !DS->hasUnsimplifiedCFG(F)) {
+      if (!WasDeferred) {
+        DS->markDeferred(F);
+        ++NumDeferredFSP;
+      }
+      continue;
+    }
 
     PassInstrumentation PI = FAM.getResult<PassInstrumentationAnalysis>(F);
     if (!PI.runBeforePass<Function>(*Pass, F))
@@ -563,6 +750,9 @@ PreservedAnalyses CGSCCToFunctionPassAdaptor::run(LazyCallGraph::SCC &C,
       assert(CG.lookupSCC(*N) == CurrentC &&
              "Current SCC not updated to the SCC containing the current node!");
     }
+
+    if (DS)
+      DS->markSimplified(F);
   }
 
   // By definition we preserve the proxy. And we preserve all analyses on
@@ -575,6 +765,39 @@ PreservedAnalyses CGSCCToFunctionPassAdaptor::run(LazyCallGraph::SCC &C,
   // We've also ensured that we updated the call graph along the way.
   PA.preserve<LazyCallGraphAnalysis>();
 
+  return PA;
+}
+
+PreservedAnalyses
+DeferredFunctionSimplificationPass::run(Module &M, ModuleAnalysisManager &MAM) {
+  auto *DS = MAM.getCachedResult<DeferredSimplificationAnalysis>(M);
+  if (!DS || !DS->isEnabled() || !DS->hasDeferred())
+    return PreservedAnalyses::all();
+
+  FunctionAnalysisManager &FAM =
+      MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+
+  PreservedAnalyses PA = PreservedAnalyses::all();
+  for (Function &F : M) {
+    if (F.isDeclaration() || !DS->isDeferred(F))
+      continue;
+
+    ++NumDeferredFallbackFSP;
+
+    PassInstrumentation PI = FAM.getResult<PassInstrumentationAnalysis>(F);
+    if (!PI.runBeforePass<Function>(*Pass, F))
+      continue;
+
+    PreservedAnalyses PassPA = Pass->run(F, FAM);
+    FAM.invalidate(F, EagerlyInvalidate ? PreservedAnalyses::none() : PassPA);
+    PI.runAfterPass<Function>(*Pass, F, PassPA);
+
+    PA.intersect(std::move(PassPA));
+    DS->markSimplified(F);
+  }
+
+  PA.preserveSet<AllAnalysesOn<Function>>();
+  PA.preserve<FunctionAnalysisManagerModuleProxy>();
   return PA;
 }
 

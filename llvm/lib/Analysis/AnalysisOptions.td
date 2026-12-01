@@ -90,6 +90,8 @@ defm : BoolField<"cfg-weights", "false",
 // CGSCCPassManager.cpp
 defm : BoolField<"abort-on-max-devirt-iterations-reached", "false",
   "Abort when the max iterations for devirtualization CGSCC repeat pass is reached">;
+defm : BoolField<"cgscc-defer-single-call-simplification", "true",
+  "Defer CGSCC function simplification for single-call module-local functions without unsimplified control flow">;
 
 // CallGraphSCCPass.cpp
 defm : ValueField<"max-devirt-iterations", "unsigned", "4", "">;

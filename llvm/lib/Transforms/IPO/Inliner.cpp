@@ -119,6 +119,9 @@ PreservedAnalyses InlinerPass::run(LazyCallGraph::SCC &InitialC,
   Module &M = *InitialC.begin()->getFunction().getParent();
   const IPOOptions &Opts = getIPOOptions(M);
   ProfileSummaryInfo *PSI = MAMProxy.getCachedResult<ProfileSummaryAnalysis>(M);
+  auto *DS = MAMProxy.getCachedResult<DeferredSimplificationAnalysis>(M);
+  if (DS && !DS->isEnabled())
+    DS = nullptr;
 
   FunctionAnalysisManager &FAM =
       AM.getResult<FunctionAnalysisManagerCGSCCProxy>(InitialC, CG)
@@ -313,6 +316,12 @@ PreservedAnalyses InlinerPass::run(LazyCallGraph::SCC &InitialC,
                                 CalleeSCC->getOuterRefSCC().size() != 1 ||
                                 CalleeN->lookup(CalleeN) != nullptr;
 
+      bool CalleeHasUnsimplifiedCFG = false;
+      if (DS) {
+        DS->recordInitialCFG(F);
+        CalleeHasUnsimplifiedCFG = DS->hasUnsimplifiedCFG(Callee);
+      }
+
       InlineResult IR = InlineFunction(
           *CB, IFI, /*MergeAttributes=*/true,
           &FAM.getResult<AAManager>(*CB->getCaller()), /*InsertLifetime=*/true,
@@ -322,6 +331,8 @@ PreservedAnalyses InlinerPass::run(LazyCallGraph::SCC &InitialC,
         Advice->recordUnsuccessfulInlining(IR);
         continue;
       }
+      if (DS)
+        DS->recordInline(F, CalleeHasUnsimplifiedCFG);
       // TODO: Shouldn't we be invalidating all analyses on F here?
       // The caller was modified, so invalidate Ephemeral Values.
       FAM.getResult<EphemeralValuesAnalysis>(F).clear();
@@ -481,6 +492,8 @@ PreservedAnalyses InlinerPass::run(LazyCallGraph::SCC &InitialC,
   // that is OK as all we do is delete things and add pointers to unordered
   // sets.
   for (Function *DeadF : DeadFunctions) {
+    if (DS)
+      DS->eraseFunction(*DeadF);
     CG.markDeadFunction(*DeadF);
     // Get the necessary information out of the call graph and nuke the
     // function there. Also, clear out any cached analyses.
