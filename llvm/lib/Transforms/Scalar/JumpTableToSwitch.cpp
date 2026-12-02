@@ -143,19 +143,39 @@ expandToSwitch(CallBase *CB, const JumpTable &JT, DomTreeUpdater &DTU,
       assert(It.second);
     }
   }
-  for (auto [Index, Func] : JT.Funcs) {
+  assert(!JT.Funcs.empty() && "Jump table must have at least one target");
+  ORE.emit([&]() {
+    return OptimizationRemark(DEBUG_TYPE, "ReplacedJumpTableWithSwitch", CB)
+           << "expanded indirect call into switch";
+  });
+  auto *Select = dyn_cast<SelectInst>(CB->getCalledOperand());
+  for (auto [I, Entry] : llvm::enumerate(JT.Funcs)) {
+    auto [Index, Func] = Entry;
     BasicBlock *B = BasicBlock::Create(Func->getContext(),
                                        "call." + Twine(Index), &F, Tail);
     DTUpdates.push_back({DominatorTree::Insert, BB, B});
     DTUpdates.push_back({DominatorTree::Insert, B, Tail});
 
-    CallBase *Call = cast<CallBase>(CB->clone());
+    CallBase *Call;
+    bool IsLast = I + 1 == JT.Funcs.size();
+    if (IsLast) {
+      // Reuse the original call without RAUW so value handles (e.g. in
+      // DevirtSCCRepeatedPass) stay on it.
+      Call = CB;
+      Call->moveBefore(*B, B->end());
+      if (PHI) {
+        PHI->takeName(Call);
+        Call->replaceUsesOutsideBlock(PHI, B);
+      }
+    } else {
+      Call = cast<CallBase>(CB->clone());
+      Call->insertInto(B, B->end());
+    }
     // The MD_prof metadata (VP kind), if it existed, can be dropped, it doesn't
     // make sense on a direct call. Note that the values are used for the branch
     // weights of the switch.
     Call->setMetadata(LLVMContext::MD_prof, nullptr);
     Call->setCalledFunction(Func);
-    Call->insertInto(B, B->end());
     Switch->addCase(
         cast<ConstantInt>(ConstantInt::get(JT.Index->getType(), Index)), B);
     GlobalValue::GUID FctID = GetGuidForFunction(*Func);
@@ -168,11 +188,6 @@ expandToSwitch(CallBase *CB, const JumpTable &JT, DomTreeUpdater &DTU,
       PHI->addIncoming(Call, B);
   }
   DTU.applyUpdates(DTUpdates);
-  ORE.emit([&]() {
-    return OptimizationRemark(DEBUG_TYPE, "ReplacedJumpTableWithSwitch", CB)
-           << "expanded indirect call into switch";
-  });
-  auto *Select = dyn_cast<SelectInst>(CB->getCalledOperand());
   SmallVector<uint32_t, 2> SelectWeights;
   // Only set branch weights on the switch if we have non-zero branch weights.
   // We can have no non-zero branch weights while having VP metadata if for
@@ -190,9 +205,6 @@ expandToSwitch(CallBase *CB, const JumpTable &JT, DomTreeUpdater &DTU,
                      /*IsExpected=*/false);
   } else
     setExplicitlyUnknownBranchWeights(*Switch, DEBUG_TYPE);
-  if (PHI)
-    CB->replaceAllUsesWith(PHI);
-  CB->eraseFromParent();
   return Tail;
 }
 
