@@ -298,7 +298,7 @@ defm : ValueField<"slp-runtime-alias-checks-max-scalar-cost-percent", "unsigned"
 defm : ValueField<"slp-schedule-budget", "int", "200000",
   "Limit the size of the SLP scheduling region per block">;
 defm : BoolField<"slp-sese-region-vectorization", "true",
-  "Vectorize non-schedulable instructions from different control equivalent blocks of the same loop (or out of loops) in the block of one of them, which dominates the others">;
+  "Vectorize side-effect-free instructions from control-equivalent blocks of the same loop (or out of loops) in the region entry or exit block">;
 defm : BoolField<"slp-split-alternate-instructions", "true",
   "Improve the code quality by splitting alternate instructions">;
 defm : OptionalValueField<"slp-threshold", "int",

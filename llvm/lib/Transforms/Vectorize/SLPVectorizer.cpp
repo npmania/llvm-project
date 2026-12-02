@@ -2796,6 +2796,10 @@ private:
   /// load if legal and profitable.
   void convertCompressedLoadToStrided(TreeEntry &E);
 
+  /// SESE region placement: BasicBlock * for hoisting into a region entry,
+  /// Instruction * for sinking before the unique lane in a region exit.
+  using RegionPlacement = PointerUnion<BasicBlock *, Instruction *>;
+
   class TreeEntry {
   public:
     using VecTreeTy = SmallVector<std::unique_ptr<TreeEntry>, 8>;
@@ -2984,10 +2988,15 @@ private:
     /// other entry kinds.
     SmallVector<unsigned, 1> StructEVIndices;
 
-    /// The entry block of the region, if the scalars are in different blocks
-    /// of this region. The vector code is emitted before the first scalar in
-    /// this block.
-    BasicBlock *RegionEntry = nullptr;
+    /// Region placement when scalars span different blocks of a SESE region.
+    RegionPlacement RegionPos;
+
+    BasicBlock *getRegionEntry() const {
+      return dyn_cast_if_present<BasicBlock *>(RegionPos);
+    }
+    Instruction *getRegionExitInst() const {
+      return dyn_cast_if_present<Instruction *>(RegionPos);
+    }
 
   private:
     /// The operands of each instruction in each lane Operands[op_index][lane].
@@ -3317,8 +3326,10 @@ private:
         interleaveComma(StructEVIndices, dbgs());
         dbgs() << "\n";
       }
-      if (RegionEntry)
-        dbgs() << "RegionEntry: " << RegionEntry->getName() << "\n";
+      if (BasicBlock *Entry = getRegionEntry())
+        dbgs() << "RegionEntry: " << Entry->getName() << "\n";
+      else if (Instruction *ExitInst = getRegionExitInst())
+        dbgs() << "RegionExit: " << ExitInst->getParent()->getName() << "\n";
       if (!CombinedEntriesWithIndices.empty()) {
         dbgs() << "Combined entries: ";
         interleaveComma(CombinedEntriesWithIndices, dbgs(), [&](const auto &P) {
@@ -3361,12 +3372,11 @@ private:
                           ArrayRef<int> ReuseShuffleIndices = {},
                           ArrayRef<unsigned> ReorderIndices = {},
                           unsigned InterleaveFactor = 0,
-                          BasicBlock *RegionEntry = nullptr) {
+                          RegionPlacement RegionPos = nullptr) {
     TreeEntry::EntryState EntryState =
         Bundle ? TreeEntry::Vectorize : TreeEntry::NeedToGather;
-    TreeEntry *E =
-        newTreeEntry(VL, EntryState, Bundle, S, UserTreeIdx,
-                     ReuseShuffleIndices, ReorderIndices, RegionEntry);
+    TreeEntry *E = newTreeEntry(VL, EntryState, Bundle, S, UserTreeIdx,
+                                ReuseShuffleIndices, ReorderIndices, RegionPos);
     if (E && InterleaveFactor > 0)
       E->setInterleave(InterleaveFactor);
     return E;
@@ -3378,7 +3388,7 @@ private:
                           const EdgeInfo &UserTreeIdx,
                           ArrayRef<int> ReuseShuffleIndices = {},
                           ArrayRef<unsigned> ReorderIndices = {},
-                          BasicBlock *RegionEntry = nullptr) {
+                          RegionPlacement RegionPos = nullptr) {
     assert(((!Bundle && (EntryState == TreeEntry::NeedToGather ||
                          EntryState == TreeEntry::SplitVectorize)) ||
             (Bundle && EntryState != TreeEntry::NeedToGather &&
@@ -3395,7 +3405,9 @@ private:
     TreeEntry *Last = Candidate.VectorizableTree.back().get();
     Last->Idx = Candidate.VectorizableTree.size() - 1;
     Last->State = EntryState;
-    Last->RegionEntry = RegionEntry;
+    Last->RegionPos = RegionPos;
+    if (Instruction *ExitInst = Last->getRegionExitInst())
+      Candidate.RegionExitBlocks.insert(ExitInst->getParent());
     if (UserTreeIdx.UserTE && UserTreeIdx.EdgeIdx != UINT_MAX)
       Shared.OperandsToTreeEntry.try_emplace(
           std::make_pair(UserTreeIdx.UserTE, UserTreeIdx.EdgeIdx), Last);
@@ -3440,7 +3452,7 @@ private:
         }
       }
     } else if (!Last->isGather()) {
-      if (isa<PHINode>(S.getMainOp()) ||
+      if (Last->getRegionExitInst() || isa<PHINode>(S.getMainOp()) ||
           isVectorLikeInstWithConstOps(S.getMainOp()) ||
           (!S.areInstructionsWithCopyableElements() &&
            doesNotNeedToSchedule(VL)) ||
@@ -3564,15 +3576,15 @@ private:
     bool IsLegal;
     bool TryToFindDuplicates;
     bool TrySplitVectorize;
-    BasicBlock *RegionEntry;
+    RegionPlacement RegionPos;
 
   public:
     ScalarsVectorizationLegality(InstructionsState S, bool IsLegal,
                                  bool TryToFindDuplicates = true,
                                  bool TrySplitVectorize = false,
-                                 BasicBlock *RegionEntry = nullptr)
+                                 RegionPlacement RegionPos = nullptr)
         : S(S), IsLegal(IsLegal), TryToFindDuplicates(TryToFindDuplicates),
-          TrySplitVectorize(TrySplitVectorize), RegionEntry(RegionEntry) {
+          TrySplitVectorize(TrySplitVectorize), RegionPos(RegionPos) {
       assert((!IsLegal || (S.valid() && TryToFindDuplicates)) &&
              "Inconsistent state");
     }
@@ -3580,8 +3592,27 @@ private:
     bool isLegal() const { return IsLegal; }
     bool tryToFindDuplicates() const { return TryToFindDuplicates; }
     bool trySplitVectorize() const { return TrySplitVectorize; }
-    BasicBlock *getRegionEntry() const { return RegionEntry; }
+    RegionPlacement getRegionPos() const { return RegionPos; }
   };
+
+  /// Returns true if \p BB has an active scheduling region.
+  bool hasScheduleRegion(BasicBlock *BB) const {
+    auto It = BlocksSchedules.find(BB);
+    return It != BlocksSchedules.end() && It->second->ScheduleStart != nullptr;
+  }
+
+  /// Returns true if \p UseTE is dominated by \p InstInExit after sinking.
+  bool isRegionExitUserEntryDominated(const Instruction *InstInExit,
+                                      const TreeEntry *UseTE) const;
+  /// Returns true if \p U is dominated by \p InstInExit after sinking.
+  bool isRegionExitUserDominated(const Instruction *InstInExit, const Use &U,
+                                 bool AllowOneHop) const;
+  /// Returns the unique exit-block instruction for \p VL if all users of sunk
+  /// instructions are dominated by the exit placement.
+  Instruction *getSESERegionExit(ArrayRef<Value *> VL,
+                                 const InstructionsState &S) const;
+  /// Re-validates dominance of active RegionExit entries before emission.
+  bool validateRegionExitEntries() const;
 
   /// Checks if the vector of the node with the user \p UserTreeIdx is used
   /// only by FP math, which may quiet NaNs and flush input subnormals itself.
@@ -3862,6 +3893,9 @@ private:
     /// A set of first non-schedulable values.
     ValueSet NonScheduledFirst;
 
+    /// Region exit blocks used by RegionExit entries in the current candidate.
+    SmallPtrSet<const BasicBlock *, 4> RegionExitBlocks;
+
     /// A map between the vectorized entries and the last instructions in the
     /// bundles. The bundles are built in use order, not in the def order of the
     /// instructions. So, we cannot rely directly on the last instruction in the
@@ -4033,6 +4067,7 @@ private:
     void clear() {
       KeptReassocScalars.clear();
       NonScheduledFirst.clear();
+      RegionExitBlocks.clear();
       EntryToLastInstruction.clear();
       LastInstructionToPos.clear();
       LoadEntriesToVectorize.clear();
@@ -12356,6 +12391,153 @@ bool BoUpSLP::isUsedOnlyByFPMath(const EdgeInfo &UserTreeIdx) const {
          });
 }
 
+bool BoUpSLP::isRegionExitUserEntryDominated(const Instruction *InstInExit,
+                                             const TreeEntry *UseTE) const {
+  if (Instruction *UseExitInst = UseTE->getRegionExitInst())
+    return DT->dominates(InstInExit, UseExitInst);
+  if (BasicBlock *UseEntry = UseTE->getRegionEntry())
+    return DT->properlyDominates(InstInExit->getParent(), UseEntry);
+  return all_of(
+      make_isa_range<Instruction>(UseTE->Scalars), [&](Instruction *S) {
+        return UseTE->isCopyableElement(S) || DT->dominates(InstInExit, S);
+      });
+}
+
+bool BoUpSLP::isRegionExitUserDominated(const Instruction *InstInExit,
+                                        const Use &U, bool AllowOneHop) const {
+  User *UI = U.getUser();
+  if (!Candidate.UserIgnoreSet.contains(UI)) {
+    bool HasActiveUseTE = false;
+    for (TreeEntry *UseTE : getTreeEntries(UI)) {
+      if (UseTE->isGather() || Shared.DeletedNodes.contains(UseTE) ||
+          Shared.TransformedToGatherNodes.contains(UseTE))
+        continue;
+      HasActiveUseTE = true;
+      if (!isRegionExitUserEntryDominated(InstInExit, UseTE))
+        return false;
+    }
+    if (HasActiveUseTE)
+      return true;
+  }
+  if (DT->dominates(InstInExit, U))
+    return true;
+  // An intermediate user may not have been added to the tree yet. Allow one
+  // hop here and re-check strictly in validateRegionExitEntries().
+  if (!AllowOneHop || isa<PHINode>(UI) || UI->use_empty() ||
+      UI->hasNUsesOrMore(UsesLimit))
+    return false;
+  return all_of(UI->uses(), [&](const Use &UU) {
+    return any_of(getTreeEntries(UU.getUser()),
+                  [&](const TreeEntry *TE) {
+                    return !TE->isGather() &&
+                           !Shared.DeletedNodes.contains(TE) &&
+                           !Shared.TransformedToGatherNodes.contains(TE);
+                  }) &&
+           isRegionExitUserDominated(InstInExit, UU, /*AllowOneHop=*/false);
+  });
+}
+
+Instruction *BoUpSLP::getSESERegionExit(ArrayRef<Value *> VL,
+                                        const InstructionsState &S) const {
+  Instruction *InstInExit = findSESERegionExit(VL, S, *DT, *LI);
+  if (!InstInExit)
+    return nullptr;
+  BasicBlock *Exit = InstInExit->getParent();
+  if (hasScheduleRegion(Exit))
+    return nullptr;
+  for (Instruction *I : make_isa_range<Instruction>(VL)) {
+    if (I->getParent() == Exit)
+      continue;
+    if (I->hasNUsesOrMore(UsesLimit) || any_of(I->uses(), [&](const Use &U) {
+          return !isRegionExitUserDominated(InstInExit, U,
+                                            /*AllowOneHop=*/true);
+        }))
+      return nullptr;
+  }
+  return InstInExit;
+}
+
+bool BoUpSLP::validateRegionExitEntries() const {
+  if (Candidate.RegionExitBlocks.empty())
+    return true;
+  SmallVector<const TreeEntry *> RegionExitEntries;
+  for (const std::unique_ptr<TreeEntry> &TEPtr : Candidate.VectorizableTree) {
+    const TreeEntry *TE = TEPtr.get();
+    if (TE->getRegionExitInst() && !Shared.DeletedNodes.contains(TE) &&
+        !Shared.TransformedToGatherNodes.contains(TE))
+      RegionExitEntries.push_back(TE);
+  }
+  if (RegionExitEntries.empty())
+    return true;
+  SmallDenseMap<const Instruction *, SmallVector<const TreeEntry *, 2>>
+      CopyableUsers;
+  SmallDenseMap<const BasicBlock *, SmallVector<const TreeEntry *, 2>>
+      NonRegionExitEntries;
+  for (const std::unique_ptr<TreeEntry> &TEPtr : Candidate.VectorizableTree) {
+    const TreeEntry *TE = TEPtr.get();
+    if (TE->isGather() || Shared.DeletedNodes.contains(TE) ||
+        Shared.TransformedToGatherNodes.contains(TE))
+      continue;
+    if (TE->hasCopyableElements()) {
+      for (Instruction *I : make_isa_range<Instruction>(TE->Scalars)) {
+        if (TE->isCopyableElement(I)) {
+          auto &Entries = CopyableUsers[I];
+          if (Entries.empty() || Entries.back() != TE)
+            Entries.push_back(TE);
+        }
+      }
+    }
+    if (!TE->RegionPos) {
+      for (Instruction *I : make_isa_range<Instruction>(TE->Scalars)) {
+        const BasicBlock *BB = I->getParent();
+        if (!TE->isCopyableElement(I) &&
+            Candidate.RegionExitBlocks.contains(BB)) {
+          auto &Entries = NonRegionExitEntries[BB];
+          if (Entries.empty() || Entries.back() != TE)
+            Entries.push_back(TE);
+        }
+      }
+    }
+  }
+  for (const TreeEntry *TE : RegionExitEntries) {
+    Instruction *InstInExit = TE->getRegionExitInst();
+    BasicBlock *Exit = InstInExit->getParent();
+    assert(!hasScheduleRegion(Exit) &&
+           "RegionExit block must not have a schedule region.");
+    if (auto It = NonRegionExitEntries.find(Exit);
+        It != NonRegionExitEntries.end()) {
+      for (const TreeEntry *OtherTE : It->second) {
+        bool HasBefore = false;
+        bool HasAfter = false;
+        for (Instruction *S : make_isa_range<Instruction>(OtherTE->Scalars)) {
+          if (S->getParent() != Exit || OtherTE->isCopyableElement(S))
+            continue;
+          HasBefore |= S->comesBefore(InstInExit);
+          HasAfter |= InstInExit->comesBefore(S);
+          if (HasBefore && HasAfter)
+            return false;
+        }
+      }
+    }
+    for (Instruction *I : make_isa_range<Instruction>(TE->Scalars)) {
+      if (I->getParent() == Exit)
+        continue;
+      if (auto It = CopyableUsers.find(I);
+          It != CopyableUsers.end() &&
+          any_of(It->second, [&](const TreeEntry *UseTE) {
+            return !isRegionExitUserEntryDominated(InstInExit, UseTE);
+          }))
+        return false;
+      if (any_of(I->uses(), [&](const Use &U) {
+            return !isRegionExitUserDominated(InstInExit, U,
+                                              /*AllowOneHop=*/false);
+          }))
+        return false;
+    }
+  }
+  return true;
+}
+
 BoUpSLP::ScalarsVectorizationLegality
 BoUpSLP::getScalarsVectorizationLegality(ArrayRef<Value *> VL, unsigned Depth,
                                          const EdgeInfo &UserTreeIdx) const {
@@ -12366,8 +12548,8 @@ BoUpSLP::getScalarsVectorizationLegality(ArrayRef<Value *> VL, unsigned Depth,
       VL, *this, /*WithProfitabilityCheck=*/true, /*SkipSameCodeCheck=*/false,
       isUsedOnlyByFPMath(UserTreeIdx));
   // The scalars from different blocks of the region are vectorized at the
-  // region entry rather than as the copyable elements.
-  BasicBlock *RegionEntry = nullptr;
+  // region entry or exit rather than as the copyable elements.
+  RegionPlacement RegionPos;
   if (Opts.slp_sese_region_vectorization &&
       (!S || S.areInstructionsWithCopyableElements()) &&
       areRegionScalars(VL, *DT, *LI)) {
@@ -12375,8 +12557,11 @@ BoUpSLP::getScalarsVectorizationLegality(ArrayRef<Value *> VL, unsigned Depth,
         VL, *this, /*WithProfitabilityCheck=*/true,
         /*SkipSameCodeCheck=*/false, isUsedOnlyByFPMath(UserTreeIdx),
         /*IsRegionScalars=*/true);
-    RegionEntry = getSESERegionEntry(VL, RegionS, *DT, *LI);
-    if (RegionEntry)
+    if (BasicBlock *Entry = getSESERegionEntry(VL, RegionS, *DT, *LI))
+      RegionPos = Entry;
+    else if (Instruction *ExitInst = getSESERegionExit(VL, RegionS))
+      RegionPos = ExitInst;
+    if (RegionPos)
       S = RegionS;
   }
 
@@ -12445,7 +12630,11 @@ BoUpSLP::getScalarsVectorizationLegality(ArrayRef<Value *> VL, unsigned Depth,
 
   // Check that all of the users of the scalars that we want to vectorize are
   // schedulable.
-  BasicBlock *BB = RegionEntry ? RegionEntry : S.getMainOp()->getParent();
+  BasicBlock *BB = S.getMainOp()->getParent();
+  if (auto *Entry = dyn_cast_if_present<BasicBlock *>(RegionPos))
+    BB = Entry;
+  else if (auto *ExitInst = dyn_cast_if_present<Instruction *>(RegionPos))
+    BB = ExitInst->getParent();
 
   if (BB->isEHPad() || isa<UnreachableInst>(BB->getTerminator()) ||
       !DT->isReachableFromEntry(BB)) {
@@ -12610,7 +12799,7 @@ BoUpSLP::getScalarsVectorizationLegality(ArrayRef<Value *> VL, unsigned Depth,
 
   return ScalarsVectorizationLegality(S, /*IsLegal=*/true,
                                       /*TryToFindDuplicates=*/true,
-                                      /*TrySplitVectorize=*/false, RegionEntry);
+                                      /*TrySplitVectorize=*/false, RegionPos);
 }
 
 /// Peel associative single-use binary chains into operand columns. Peeled
@@ -12934,9 +13123,10 @@ void BoUpSLP::buildTreeRec(ArrayRef<Value *> VLRef, unsigned Depth,
   }
   // The split nodes are emitted after the last scalar, which does not dominate
   // the users of the scalars from the other blocks of the region.
-  BasicBlock *RegionEntry = Legality.getRegionEntry();
+  RegionPlacement RegionPos = Legality.getRegionPos();
+  bool IsRegionExit = isa_and_present<Instruction *>(RegionPos);
 
-  if (SplitStoredValues && S && !RegionEntry && UserTreeIdx.UserTE &&
+  if (SplitStoredValues && S && !RegionPos && UserTreeIdx.UserTE &&
       UserTreeIdx.UserTE->Idx == 0 && TrySplitNode(S, /*SplitInHalves=*/true))
     return;
 
@@ -12947,7 +13137,7 @@ void BoUpSLP::buildTreeRec(ArrayRef<Value *> VLRef, unsigned Depth,
   // Cmp nodes with interchangeable lanes (e.g. x == 0 mixed with x <u C)
   // try the split by the original predicates, like the alternate nodes. The
   // trunc X to i1 and constant lanes have no original predicate.
-  if (!RegionEntry && S.getOpcode() == Instruction::ICmp && !S.isAltShuffle() &&
+  if (!RegionPos && S.getOpcode() == Instruction::ICmp && !S.isAltShuffle() &&
       all_of(VL, IsaPred<ICmpInst, PoisonValue>)) {
     auto SameOrSwapped = [](const ICmpInst *CI, CmpInst::Predicate P) {
       return CI->getPredicate() == P ||
@@ -13127,39 +13317,43 @@ void BoUpSLP::buildTreeRec(ArrayRef<Value *> VLRef, unsigned Depth,
   }
 
   Instruction *VL0 = S.getMainOp();
-  BasicBlock *BB = VL0->getParent();
-  auto &BSRef = BlocksSchedules[BB];
-  if (!BSRef)
-    BSRef = std::make_unique<BlockScheduling>(BB, Opts.slp_schedule_budget);
+  ScheduleBundle *BundlePtr = nullptr;
+  if (!IsRegionExit) {
+    BasicBlock *BB = VL0->getParent();
+    auto &BSRef = BlocksSchedules[BB];
+    if (!BSRef)
+      BSRef = std::make_unique<BlockScheduling>(BB, Opts.slp_schedule_budget);
 
-  BlockScheduling &BS = *BSRef;
-  TreeBlocksSchedules.insert(&BS);
+    BlockScheduling &BS = *BSRef;
+    TreeBlocksSchedules.insert(&BS);
 
-  SetVector<Value *> UniqueValues(llvm::from_range, VL);
-  std::optional<ScheduleBundle *> BundlePtr =
-      BS.tryScheduleBundle(UniqueValues.getArrayRef(), this, S, UserTreeIdx);
+    SetVector<Value *> UniqueValues(llvm::from_range, VL);
+    std::optional<ScheduleBundle *> Res =
+        BS.tryScheduleBundle(UniqueValues.getArrayRef(), this, S, UserTreeIdx);
 #ifdef EXPENSIVE_CHECKS
-  // Make sure we didn't break any internal invariants
-  BS.verify();
+    // Make sure we didn't break any internal invariants
+    BS.verify();
 #endif
-  if (!BundlePtr || (*BundlePtr && !*BundlePtr.value())) {
-    LLVM_DEBUG(dbgs() << "SLP: We are not able to schedule this bundle!\n");
-    // Last chance to try to vectorize alternate node.
-    if (S.isAltShuffle() && ReuseShuffleIndices.empty() && TrySplitNode(S))
-      return;
-    // Last chance to try to vectorize copyable node.
-    if (!RegionEntry && S.areInstructionsWithCopyableElements() &&
-        ReuseShuffleIndices.empty()) {
-      InstructionsState AltS = getSameOpcode(VL, *TLI);
-      if (AltS && AltS.isAltShuffle() && TrySplitNode(AltS))
+    if (!Res || (*Res && !**Res)) {
+      LLVM_DEBUG(dbgs() << "SLP: We are not able to schedule this bundle!\n");
+      // Last chance to try to vectorize alternate node.
+      if (S.isAltShuffle() && ReuseShuffleIndices.empty() && TrySplitNode(S))
         return;
+      // Last chance to try to vectorize copyable node.
+      if (!RegionPos && S.areInstructionsWithCopyableElements() &&
+          ReuseShuffleIndices.empty()) {
+        InstructionsState AltS = getSameOpcode(VL, *TLI);
+        if (AltS && AltS.isAltShuffle() && TrySplitNode(AltS))
+          return;
+      }
+      newGatherTreeEntry(VL, S, UserTreeIdx, ReuseShuffleIndices);
+      Candidate.NonScheduledFirst.insert(VL.front());
+      if (S.getOpcode() == Instruction::Load &&
+          BS.ScheduleRegionSize < BS.ScheduleRegionSizeLimit)
+        registerNonVectorizableLoads(ArrayRef(VL));
+      return;
     }
-    newGatherTreeEntry(VL, S, UserTreeIdx, ReuseShuffleIndices);
-    Candidate.NonScheduledFirst.insert(VL.front());
-    if (S.getOpcode() == Instruction::Load &&
-        BS.ScheduleRegionSize < BS.ScheduleRegionSizeLimit)
-      registerNonVectorizableLoads(ArrayRef(VL));
-    return;
+    BundlePtr = *Res;
   }
   InstructionsCompatibilityAnalysis Analysis(*DT, *DL, *TTI, *TLI);
   SmallVector<ValueList> Operands = Analysis.buildOperands(S, VL, *this);
@@ -13184,7 +13378,7 @@ void BoUpSLP::buildTreeRec(ArrayRef<Value *> VLRef, unsigned Depth,
   // Snapshot of the pre-flatten operand columns, used by both revert points.
   SmallVector<ValueList> NaturalTwoColumns;
   std::tuple<unsigned, unsigned, unsigned, int> ReassocPeeledQuality;
-  if (Opts.slp_reassociate_ops && Operands.size() == 2 &&
+  if (!IsRegionExit && Opts.slp_reassociate_ops && Operands.size() == 2 &&
       S.getFPCopyables() != FPCopyables::Blended && all_of(VL, [&](Value *V) {
         if (!S.isAltShuffle() && S.isCopyableElement(V))
           return true;
@@ -13258,7 +13452,7 @@ void BoUpSLP::buildTreeRec(ArrayRef<Value *> VLRef, unsigned Depth,
     });
   };
   ScheduleBundle Empty;
-  ScheduleBundle &Bundle = BundlePtr.value() ? *BundlePtr.value() : Empty;
+  ScheduleBundle &Bundle = BundlePtr ? *BundlePtr : Empty;
   LLVM_DEBUG(dbgs() << "SLP: We are able to schedule this bundle.\n");
 
   unsigned ShuffleOrOp =
@@ -13479,7 +13673,7 @@ void BoUpSLP::buildTreeRec(ArrayRef<Value *> VLRef, unsigned Depth,
       }
       TreeEntry *TE = newTreeEntry(VL, Bundle /*vectorized*/, S, UserTreeIdx,
                                    ReuseShuffleIndices, /*ReorderIndices=*/{},
-                                   /*InterleaveFactor=*/0, RegionEntry);
+                                   /*InterleaveFactor=*/0, RegionPos);
       LLVM_DEBUG(dbgs() << "SLP: added a new TreeEntry (CastInst).\n";
                  TE->dump());
 
@@ -13508,7 +13702,7 @@ void BoUpSLP::buildTreeRec(ArrayRef<Value *> VLRef, unsigned Depth,
       CmpInst::Predicate P0 = cast<CmpInst>(VL0)->getPredicate();
       TreeEntry *TE = newTreeEntry(VL, Bundle /*vectorized*/, S, UserTreeIdx,
                                    ReuseShuffleIndices, /*ReorderIndices=*/{},
-                                   /*InterleaveFactor=*/0, RegionEntry);
+                                   /*InterleaveFactor=*/0, RegionPos);
       LLVM_DEBUG(dbgs() << "SLP: added a new TreeEntry (CmpInst).\n";
                  TE->dump());
       // The ands of the bit tests are peeled into the operands of the node.
@@ -13581,7 +13775,7 @@ void BoUpSLP::buildTreeRec(ArrayRef<Value *> VLRef, unsigned Depth,
     case Instruction::Freeze: {
       TreeEntry *TE = newTreeEntry(VL, Bundle /*vectorized*/, S, UserTreeIdx,
                                    ReuseShuffleIndices, /*ReorderIndices=*/{},
-                                   /*InterleaveFactor=*/0, RegionEntry);
+                                   /*InterleaveFactor=*/0, RegionPos);
       LLVM_DEBUG(
           dbgs() << "SLP: added a new TreeEntry "
                     "(SelectInst/UnaryOperator/BinaryOperator/FreezeInst).\n";
@@ -13645,7 +13839,7 @@ void BoUpSLP::buildTreeRec(ArrayRef<Value *> VLRef, unsigned Depth,
     case Instruction::GetElementPtr: {
       TreeEntry *TE = newTreeEntry(VL, Bundle /*vectorized*/, S, UserTreeIdx,
                                    ReuseShuffleIndices, /*ReorderIndices=*/{},
-                                   /*InterleaveFactor=*/0, RegionEntry);
+                                   /*InterleaveFactor=*/0, RegionPos);
       LLVM_DEBUG(dbgs() << "SLP: added a new TreeEntry (GetElementPtrInst).\n";
                  TE->dump());
       TE->setOperands(Operands);
@@ -13700,7 +13894,7 @@ void BoUpSLP::buildTreeRec(ArrayRef<Value *> VLRef, unsigned Depth,
 
       TreeEntry *TE = newTreeEntry(VL, Bundle /*vectorized*/, S, UserTreeIdx,
                                    ReuseShuffleIndices, /*ReorderIndices=*/{},
-                                   /*InterleaveFactor=*/0, RegionEntry);
+                                   /*InterleaveFactor=*/0, RegionPos);
       LLVM_DEBUG(dbgs() << "SLP: added a new TreeEntry (CallInst).\n";
                  TE->dump());
       if (isCommutative(VL0)) {
@@ -13722,7 +13916,7 @@ void BoUpSLP::buildTreeRec(ArrayRef<Value *> VLRef, unsigned Depth,
     case Instruction::ShuffleVector: {
       TreeEntry *TE = newTreeEntry(VL, Bundle /*vectorized*/, S, UserTreeIdx,
                                    ReuseShuffleIndices, /*ReorderIndices=*/{},
-                                   /*InterleaveFactor=*/0, RegionEntry);
+                                   /*InterleaveFactor=*/0, RegionPos);
       if (S.isAltShuffle()) {
         LLVM_DEBUG(dbgs() << "SLP: added a new TreeEntry (isAltShuffle).\n";
                    TE->dump());
@@ -17716,7 +17910,7 @@ BoUpSLP::getEntryCost(const TreeEntry *E, ArrayRef<Value *> VectorizedVals,
           E->State == TreeEntry::BlendedLoadVectorize) &&
          "Unhandled state");
   assert(E->getOpcode() &&
-         ((allSameType(VL) && (E->RegionEntry || allSameBlock(VL))) ||
+         ((allSameType(VL) && (E->RegionPos || allSameBlock(VL))) ||
           (E->getOpcode() == Instruction::GetElementPtr &&
            E->getMainOp()->getType()->isPointerTy()) ||
           E->hasCopyableElements()) &&
@@ -20568,6 +20762,8 @@ BoUpSLP::calculateTreeCostAndTrimNonProfitable(ArrayRef<Value *> VectorizedVals,
                << Candidate.VectorizableTree.size() << ".\n");
     return InstructionCost::getInvalid();
   }
+  if (!validateRegionExitEntries())
+    return InstructionCost::getInvalid();
 
   // The tree is priced, so its minimal vector nodes are analyzed, including the
   // ones, trimmed below as non-profitable. The verdict of the tree itself does
@@ -21478,6 +21674,7 @@ BoUpSLP::calculateTreeCostAndTrimNonProfitable(ArrayRef<Value *> VectorizedVals,
     return SumNodesCosts();
   };
   const InstructionCost TrimmedCost = NewCost + LoadsExtractsCost;
+  const bool TrimmedValid = validateRegionExitEntries();
   auto TrimmedDeletedNodes = Shared.DeletedNodes;
   auto TrimmedTransformedNodes = Shared.TransformedToGatherNodes;
   auto TrimmedNodesCosts = NodesCosts;
@@ -21485,7 +21682,7 @@ BoUpSLP::calculateTreeCostAndTrimNonProfitable(ArrayRef<Value *> VectorizedVals,
   const InstructionCost RestoredCost = ComputeRestoredCost();
   LLVM_DEBUG(dbgs() << "SLP: Trimmed tree cost = " << TrimmedCost
                     << ", restored tree cost = " << RestoredCost << ".\n");
-  const bool Reverted = TrimmedCost > RestoredCost ||
+  const bool Reverted = !TrimmedValid || TrimmedCost > RestoredCost ||
                         (!PreferTrimmedTree && TrimmedCost == RestoredCost);
   if (Reverted) {
     NewCost = RestoredCost;
@@ -21533,6 +21730,9 @@ InstructionCost BoUpSLP::getTreeCost(InstructionCost TreeCost,
                                      ArrayRef<Value *> VectorizedVals,
                                      InstructionCost ReductionCost,
                                      Instruction *RdxRoot) {
+  if (!validateRegionExitEntries())
+    return InstructionCost::getInvalid();
+
   // Reject vectorization if the vector code would produce more instructions
   // than the scalar code. The cost model may underestimate overhead from
   // shuffles, inserts, and extracts.
@@ -21887,6 +22087,14 @@ InstructionCost BoUpSLP::getTreeCost(InstructionCost TreeCost,
       // marked as externally used already.
       auto *Inst = cast<Instruction>(EU.Scalar);
       InstructionCost ScalarCost = TTI->getInstructionCost(Inst, CostKind);
+      auto IsInRegionExit = [&](Value *V) {
+        return !Candidate.RegionExitBlocks.empty() &&
+               any_of(getTreeEntries(V), [&](const TreeEntry *TE) {
+                 return TE->getRegionExitInst() != nullptr &&
+                        !Shared.DeletedNodes.contains(TE) &&
+                        !Shared.TransformedToGatherNodes.contains(TE);
+               });
+      };
       auto OperandIsScalar = [&](Value *V) {
         if (!isVectorized(V)) {
           // Some extractelements might be not vectorized, but
@@ -21896,18 +22104,20 @@ InstructionCost BoUpSLP::getTreeCost(InstructionCost TreeCost,
             return !EE->hasOneUse() || !Shared.MustGather.contains(EE);
           return true;
         }
-        if (isa<StructType>(V->getType()))
+        if (isa<StructType>(V->getType()) || !ValueToExtUses->contains(V))
           return false;
-        return ValueToExtUses->contains(V);
+        return !IsInRegionExit(V);
       };
       // The original freeze may produce a value different from the vector lane
       // if its operand is undef or poison.
-      bool CanBeUsedAsScalar =
-          !isa<FreezeInst>(Inst) && all_of(Inst->operands(), OperandIsScalar);
+      bool CanBeUsedAsScalar = !Entry->getRegionExitInst() &&
+                               !isa<FreezeInst>(Inst) &&
+                               all_of(Inst->operands(), OperandIsScalar);
       bool CanBeUsedAsScalarCast = false;
-      if (auto *CI = dyn_cast<CastInst>(Inst); CI && !CanBeUsedAsScalar) {
+      if (auto *CI = dyn_cast<CastInst>(Inst);
+          CI && !Entry->getRegionExitInst() && !CanBeUsedAsScalar) {
         if (auto *Op = dyn_cast<Instruction>(CI->getOperand(0));
-            Op && !isa<FreezeInst>(Op) &&
+            Op && !isa<FreezeInst>(Op) && !IsInRegionExit(Op) &&
             all_of(Op->operands(), OperandIsScalar)) {
           InstructionCost OpCost =
               (isVectorized(Op) && !ValueToExtUses->contains(Op))
@@ -23736,15 +23946,21 @@ Instruction &BoUpSLP::getLastInstructionInBundle(const TreeEntry *E) {
   if (It != Candidate.EntryToLastInstruction.end())
     return *cast<Instruction>(It->second);
   Instruction *Res = nullptr;
-  if (E->RegionEntry) {
+  if (BasicBlock *Entry = E->getRegionEntry()) {
     for (Instruction *I : make_isa_range<Instruction>(E->Scalars))
-      if (I->getParent() == E->RegionEntry && !E->isCopyableElement(I) &&
+      if (I->getParent() == Entry && !E->isCopyableElement(I) &&
           (!Res || I->comesBefore(Res)))
         Res = I;
     assert(Res && E->doesNotNeedToSchedule() &&
            "Expected a non-scheduled node with a scalar in the region entry.");
     Candidate.EntryToLastInstruction.try_emplace(E, Res);
     return *Res;
+  }
+  if (Instruction *ExitInst = E->getRegionExitInst()) {
+    assert(E->doesNotNeedToSchedule() &&
+           "Expected a non-scheduled node in the region exit.");
+    Candidate.EntryToLastInstruction.try_emplace(E, ExitInst);
+    return *ExitInst;
   }
   // Get the basic block this bundle is in. All instructions in the bundle
   // should be in this block (except for extractelement-like instructions with
@@ -24018,7 +24234,7 @@ void BoUpSLP::setInsertPointAfterBundle(const TreeEntry *E) {
     }
   }
   Builder.SetCurrentDebugLocation(
-      (E->RegionEntry ? LastInst : Front)->getDebugLoc());
+      (E->RegionPos ? LastInst : Front)->getDebugLoc());
 }
 
 Value *BoUpSLP::gather(
@@ -27671,6 +27887,8 @@ bool BoUpSLP::canVersionForRuntimeChecks() {
     return false;
   if (Shared.RTChecks.BasePairs.size() > Opts.slp_max_runtime_alias_checks)
     return false;
+  if (!Candidate.RegionExitBlocks.empty())
+    return false;
   BasicBlock *BB = Shared.RTChecks.BB;
   // Block-level preconditions (loop/optsize/duplicability/...) are the same
   // ones used to gate the optimistic retry, so reuse them here.
@@ -29299,6 +29517,10 @@ BoUpSLP::BlockScheduling::tryScheduleBundle(ArrayRef<Value *> VL, BoUpSLP *SLP,
   bool DoesNotRequireScheduling =
       (!HasCopyables && doesNotNeedToSchedule(VL)) ||
       all_of(VL, [&](Value *V) { return S.isNonSchedulable(V); });
+  // Do not schedule blocks that host RegionExit entries, so sunk definitions
+  // stay before their local users.
+  if (!DoesNotRequireScheduling && SLP->Candidate.RegionExitBlocks.contains(BB))
+    return std::nullopt;
   if (S.areInstructionsWithCopyableElements() && EI && EI.UserTE->hasState() &&
       EI.UserTE->hasCopyableElements() &&
       EI.UserTE->getMainOp()->getParent() == S.getMainOp()->getParent() &&
@@ -37468,14 +37690,33 @@ bool SLPVectorizerPass::tryToVectorize(
     return false;
   }
 
-  Value *P = I->getParent();
+  BasicBlock *P = I->getParent();
 
-  // Vectorize in current basic block only.
+  // Vectorize in current basic block, or across control-equivalent SESE
+  // blocks when enabled.
   auto *Op0 = dyn_cast<Instruction>(I->getOperand(0));
   auto *Op1 = dyn_cast<Instruction>(I->getOperand(1));
-  if (!Op0 || !Op1 || Op0->getParent() != P || Op1->getParent() != P ||
-      R.isDeleted(Op0) || R.isDeleted(Op1))
+  if (!Op0 || !Op1 || R.isDeleted(Op0) || R.isDeleted(Op1))
     return false;
+  bool SameBlock = Op0->getParent() == P && Op1->getParent() == P;
+  if (!SameBlock) {
+    if (AllowFMACandidates || !Opts->slp_sese_region_vectorization ||
+        Op0->getOpcode() != Op1->getOpcode() ||
+        (Op0->getParent() != P && Op1->getParent() != P))
+      return false;
+    Instruction *ExitOp = Op0->getParent() == P ? Op0 : Op1;
+    Instruction *OtherOp = ExitOp == Op0 ? Op1 : Op0;
+    if (!DT->isReachableFromEntry(P) ||
+        LI->getLoopFor(OtherOp->getParent()) != LI->getLoopFor(P) ||
+        !DT->dominates(OtherOp->getParent(), P) ||
+        OtherOp->hasNUsesOrMore(UsesLimit) ||
+        any_of(OtherOp->uses(),
+               [&](const Use &U) { return !DT->dominates(ExitOp, U); }))
+      return false;
+    Value *Ops[] = {Op0, Op1};
+    if (!findSESERegionExit(Ops, getSameOpcode(Ops, *TLI), *DT, *LI))
+      return false;
+  }
 
   // First collect all possible candidates
   SmallVector<std::pair<Value *, Value *>, 4> Candidates;
@@ -37483,23 +37724,25 @@ bool SLPVectorizerPass::tryToVectorize(
 
   auto *A = dyn_cast<BinaryOperator>(Op0);
   auto *B = dyn_cast<BinaryOperator>(Op1);
-  // Try to skip B.
-  if (A && B && B->hasOneUse()) {
-    auto *B0 = dyn_cast<BinaryOperator>(B->getOperand(0));
-    auto *B1 = dyn_cast<BinaryOperator>(B->getOperand(1));
-    if (B0 && B0->getParent() == P && !R.isDeleted(B0))
-      Candidates.emplace_back(A, B0);
-    if (B1 && B1->getParent() == P && !R.isDeleted(B1))
-      Candidates.emplace_back(A, B1);
-  }
-  // Try to skip A.
-  if (B && A && A->hasOneUse()) {
-    auto *A0 = dyn_cast<BinaryOperator>(A->getOperand(0));
-    auto *A1 = dyn_cast<BinaryOperator>(A->getOperand(1));
-    if (A0 && A0->getParent() == P && !R.isDeleted(A0))
-      Candidates.emplace_back(A0, B);
-    if (A1 && A1->getParent() == P && !R.isDeleted(A1))
-      Candidates.emplace_back(A1, B);
+  if (SameBlock) {
+    // Try to skip B.
+    if (A && B && B->hasOneUse()) {
+      auto *B0 = dyn_cast<BinaryOperator>(B->getOperand(0));
+      auto *B1 = dyn_cast<BinaryOperator>(B->getOperand(1));
+      if (B0 && B0->getParent() == P && !R.isDeleted(B0))
+        Candidates.emplace_back(A, B0);
+      if (B1 && B1->getParent() == P && !R.isDeleted(B1))
+        Candidates.emplace_back(A, B1);
+    }
+    // Try to skip A.
+    if (B && A && A->hasOneUse()) {
+      auto *A0 = dyn_cast<BinaryOperator>(A->getOperand(0));
+      auto *A1 = dyn_cast<BinaryOperator>(A->getOperand(1));
+      if (A0 && A0->getParent() == P && !R.isDeleted(A0))
+        Candidates.emplace_back(A0, B);
+      if (A1 && A1->getParent() == P && !R.isDeleted(A1))
+        Candidates.emplace_back(A1, B);
+    }
   }
 
   auto TryToReduce = [this, &R, &TTI = *TTI](Instruction *Inst,
@@ -37576,7 +37819,7 @@ bool SLPVectorizerPass::tryToVectorize(
     return HorRdx.tryToReduce(R, *DL, &TTI, *TLI, AC, *DT, *LI) != nullptr;
   };
   if (Candidates.size() == 1)
-    return TryToReduce(I, {Op0, Op1}) ||
+    return (SameBlock && TryToReduce(I, {Op0, Op1})) ||
            (!AllowFMACandidates && tryToVectorizeList({Op0, Op1}, R));
 
   // We have multiple options. Try to pick the single best.
@@ -39250,17 +39493,19 @@ bool SLPVectorizerPass::vectorizeStoreChains(BoUpSLP &R) {
         return false;
       if (S)
         return true;
-      if (!SameParent)
-        return Opts->slp_sese_region_vectorization &&
-               areRegionScalars(NewVL, *DT, *LI) &&
-               getSESERegionEntry(NewVL,
-                                  Analysis.buildInstructionsState(
-                                      NewVL, R,
-                                      /*WithProfitabilityCheck=*/false,
-                                      /*SkipSameCodeCheck=*/false,
-                                      /*HasFPMathUser=*/false,
-                                      /*IsRegionScalars=*/true),
-                                  *DT, *LI);
+      if (!SameParent) {
+        if (!Opts->slp_sese_region_vectorization ||
+            !areRegionScalars(NewVL, *DT, *LI))
+          return false;
+        InstructionsState RegionS =
+            Analysis.buildInstructionsState(NewVL, R,
+                                            /*WithProfitabilityCheck=*/false,
+                                            /*SkipSameCodeCheck=*/false,
+                                            /*HasFPMathUser=*/false,
+                                            /*IsRegionScalars=*/true);
+        return getSESERegionEntry(NewVL, RegionS, *DT, *LI) ||
+               findSESERegionExit(NewVL, RegionS, *DT, *LI);
+      }
     }
     return V1->getValueOperand()->getValueID() ==
            V2->getValueOperand()->getValueID();

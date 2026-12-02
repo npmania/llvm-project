@@ -407,6 +407,12 @@ bool areRegionScalars(ArrayRef<Value *> VL, const DominatorTree &DT,
 BasicBlock *getSESERegionEntry(ArrayRef<Value *> VL, const InstructionsState &S,
                                const DominatorTree &DT, const LoopInfo &LI);
 
+/// Return the unique instruction in the region exit block if \p VL can be sunk
+/// there from dominating control-equivalent blocks.
+Instruction *findSESERegionExit(ArrayRef<Value *> VL,
+                                const InstructionsState &S,
+                                const DominatorTree &DT, const LoopInfo &LI);
+
 /// \returns the main or alternate operation from \p S matching \p I, together
 /// with the operands of \p I adjusted to the selected operation.
 std::pair<Instruction *, SmallVector<Value *>>

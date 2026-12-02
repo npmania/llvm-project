@@ -19,6 +19,7 @@
 #include "llvm/ADT/bit.h"
 #include "llvm/Analysis/IVDescriptors.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Analysis/VectorUtils.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
@@ -1106,6 +1107,28 @@ static bool isControlEquivalentToEntry(const BasicBlock *Entry,
   return true;
 }
 
+/// Return true if \p Exit can reach itself without passing through \p Entry.
+/// Conservatively returns true if the search limit is exceeded.
+static bool mayExitExecuteMoreThanEntry(const BasicBlock *Entry,
+                                        const BasicBlock *Exit,
+                                        const DominatorTree &DT) {
+  constexpr unsigned MaxBlocks = 64;
+  SmallVector<const BasicBlock *> Worklist(predecessors(Exit));
+  SmallPtrSet<const BasicBlock *, 8> Visited;
+  while (!Worklist.empty()) {
+    const BasicBlock *Pred = Worklist.pop_back_val();
+    if (Pred == Exit)
+      return true;
+    if (Pred == Entry || !DT.isReachableFromEntry(Pred) ||
+        !Visited.insert(Pred).second)
+      continue;
+    if (Visited.size() > MaxBlocks)
+      return true;
+    append_range(Worklist, predecessors(Pred));
+  }
+  return false;
+}
+
 BasicBlock *getSESERegionEntry(ArrayRef<Value *> VL, const InstructionsState &S,
                                const DominatorTree &DT, const LoopInfo &LI) {
   if (!S || S.isAltShuffle())
@@ -1154,6 +1177,54 @@ BasicBlock *getSESERegionEntry(ArrayRef<Value *> VL, const InstructionsState &S,
       }))
     return nullptr;
   return Entry;
+}
+
+Instruction *findSESERegionExit(ArrayRef<Value *> VL,
+                                const InstructionsState &S,
+                                const DominatorTree &DT, const LoopInfo &LI) {
+  if (!S || S.isAltShuffle() || S.areInstructionsWithCopyableElements() ||
+      isa<PHINode, ExtractElementInst, ExtractValueInst, InsertElementInst,
+          InsertValueInst>(S.getMainOp()) ||
+      (S.getOpcode() == Instruction::ICmp && any_of(VL, IsaPred<TruncInst>)))
+    return nullptr;
+
+  SmallPtrSet<const BasicBlock *, 4> Blocks;
+  BasicBlock *Entry = nullptr;
+  BasicBlock *Exit = nullptr;
+  for (Instruction *I : make_isa_range<Instruction>(VL)) {
+    if (S.isExpandedBinOp(I) || mayHaveNonDefUseDependency(*I))
+      return nullptr;
+    if (auto *CB = dyn_cast<CallBase>(I); CB && CB->isConvergent())
+      return nullptr;
+    BasicBlock *BB = I->getParent();
+    if (Blocks.insert(BB).second) {
+      if (!Entry || DT.dominates(BB, Entry))
+        Entry = BB;
+      if (!Exit || DT.dominates(Exit, BB))
+        Exit = BB;
+    }
+  }
+  if (Blocks.size() <= 1 || Exit->isEHPad())
+    return nullptr;
+
+  if (any_of(Blocks,
+             [&](const BasicBlock *BB) { return !DT.dominates(BB, Exit); }))
+    return nullptr;
+
+  Instruction *InstInExit = nullptr;
+  for (Instruction *I : make_isa_range<Instruction>(VL)) {
+    if (I->getParent() != Exit)
+      continue;
+    if (InstInExit && InstInExit != I)
+      return nullptr;
+    InstInExit = I;
+  }
+  assert(InstInExit && "Expected an instruction in the region exit.");
+
+  if (!isControlEquivalentToEntry(Entry, Exit, DT, LI) ||
+      mayExitExecuteMoreThanEntry(Entry, Exit, DT))
+    return nullptr;
+  return InstInExit;
 }
 
 std::pair<Instruction *, SmallVector<Value *>>
