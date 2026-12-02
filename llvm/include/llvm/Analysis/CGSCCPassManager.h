@@ -95,6 +95,7 @@
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cassert>
+#include <memory>
 #include <utility>
 
 namespace llvm {
@@ -517,6 +518,85 @@ public:
 
   Result run(Function &F, FunctionAnalysisManager &FAM) { return Result(); }
 };
+
+/// Tracks per-function state used to defer CGSCC function simplification for
+/// single-call module-local functions without unsimplified control flow.
+class DeferredSimplificationAnalysis
+    : public AnalysisInfoMixin<DeferredSimplificationAnalysis> {
+public:
+  LLVM_ABI static AnalysisKey Key;
+
+  class Result {
+    struct State;
+    std::unique_ptr<State> Impl;
+
+    explicit Result(std::unique_ptr<State> Impl);
+    friend class DeferredSimplificationAnalysis;
+
+  public:
+    LLVM_ABI Result();
+    LLVM_ABI Result(Result &&Arg) noexcept;
+    LLVM_ABI Result &operator=(Result &&RHS) noexcept;
+    LLVM_ABI ~Result();
+
+    bool invalidate(Module &, const PreservedAnalyses &PA,
+                    ModuleAnalysisManager::Invalidator &) {
+      auto PAC = PA.getChecker<DeferredSimplificationAnalysis>();
+      return !PAC.preservedWhenStateless();
+    }
+
+    bool isEnabled() const { return Impl != nullptr; }
+    /// Returns whether \p F has unsimplified cyclic control flow, computing it
+    /// lazily if unrecorded.
+    LLVM_ABI bool hasUnsimplifiedCFG(const Function &F) const;
+    /// Records \p F's initial cyclic-CFG state if not already recorded.
+    LLVM_ABI void recordInitialCFG(const Function &F);
+    /// Propagates \p CalleeHasUnsimplifiedCFG into \p Caller after inlining.
+    LLVM_ABI void recordInline(const Function &Caller,
+                               bool CalleeHasUnsimplifiedCFG);
+    LLVM_ABI void markDeferred(const Function &F);
+    LLVM_ABI void markSimplified(const Function &F);
+    LLVM_ABI bool isDeferred(const Function &F) const;
+    LLVM_ABI bool hasDeferred() const;
+    LLVM_ABI void eraseFunction(const Function &F);
+  };
+
+  /// Returns true if \p F is local or a likely-module-local linkonce_odr
+  /// function.
+  LLVM_ABI static bool isCandidate(const Function &F);
+
+  LLVM_ABI Result run(Module &M, ModuleAnalysisManager &MAM);
+};
+
+/// Runs a wrapped function pass over functions whose CGSCC simplification
+/// was deferred by \c CGSCCToFunctionPassAdaptor.
+class DeferredFunctionSimplificationPass
+    : public RequiredPassInfoMixin<DeferredFunctionSimplificationPass> {
+public:
+  using PassConceptT = detail::PassConcept<Function, FunctionAnalysisManager>;
+
+  explicit DeferredFunctionSimplificationPass(PassConceptT::unique_ptr Pass,
+                                              bool EagerlyInvalidate)
+      : Pass(std::move(Pass)), EagerlyInvalidate(EagerlyInvalidate) {}
+
+  LLVM_ABI PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM);
+
+private:
+  PassConceptT::unique_ptr Pass;
+  bool EagerlyInvalidate;
+};
+
+/// A function to deduce a function pass type and wrap it in
+/// \c DeferredFunctionSimplificationPass.
+template <typename FunctionPassT>
+DeferredFunctionSimplificationPass
+createDeferredFunctionSimplificationPass(FunctionPassT &&Pass,
+                                         bool EagerlyInvalidate = false) {
+  using PassModelT =
+      detail::PassModel<Function, FunctionPassT, FunctionAnalysisManager>;
+  return DeferredFunctionSimplificationPass(PassModelT::create(std::move(Pass)),
+                                            EagerlyInvalidate);
+}
 
 /// A helper that repeats an SCC pass each time an indirect call is refined to
 /// a direct call by that pass.

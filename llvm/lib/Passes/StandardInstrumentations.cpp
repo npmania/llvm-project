@@ -264,7 +264,8 @@ bool isIgnored(StringRef PassID) {
   return isSpecialPass(PassID,
                        {"PassManager", "PassAdaptor", "AnalysisManagerProxy",
                         "DevirtSCCRepeatedPass", "ModuleInlinerWrapperPass",
-                        "VerifierPass", "PrintModulePass", "PrintMIRPass",
+                        "DeferredFunctionSimplificationPass", "VerifierPass",
+                        "PrintModulePass", "PrintMIRPass",
                         "RequireAnalysisPass", "InvalidateAnalysisPass"});
 }
 

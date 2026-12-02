@@ -878,6 +878,11 @@ PassBuilder::buildInlinerPipeline(OptimizationLevel Level,
   // the inliner pass.
   MIWP.addModulePass(RequireAnalysisPass<ProfileSummaryAnalysis, Module>());
 
+  // Track functions whose CGSCC simplification is deferred until after
+  // inlining.
+  MIWP.addModulePass(
+      RequireAnalysisPass<DeferredSimplificationAnalysis, Module>());
+
   // Now begin the main postorder CGSCC pipeline.
   // FIXME: The current CGSCC pipeline has its origins in the legacy pass
   // manager and trying to emulate its precise behavior. Much of this doesn't
@@ -939,9 +944,19 @@ PassBuilder::buildInlinerPipeline(OptimizationLevel Level,
     MainCGPipeline.addPass(CoroAnnotationElidePass());
   }
 
+  // Run function simplification on any deferred functions that were not
+  // inlined.
+  MIWP.addLateModulePass(createDeferredFunctionSimplificationPass(
+      buildFunctionSimplificationPipeline(Level, Phase),
+      *PTO.EagerlyInvalidateAnalyses));
+
   // Make sure we don't affect potential future NoRerun CGSCC adaptors.
   MIWP.addLateModulePass(createModuleToFunctionPassAdaptor(
       InvalidateAnalysisPass<ShouldNotRunFunctionPassesAnalysis>()));
+
+  // Release deferred simplification state after fallback runs.
+  MIWP.addLateModulePass(
+      InvalidateAnalysisPass<DeferredSimplificationAnalysis>());
 
   return MIWP;
 }
