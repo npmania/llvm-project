@@ -380,5 +380,602 @@ exit:
 }
 
 declare void @fn()
+declare void @use(i32)
+declare i32 @llvm.smax.i32(i32, i32)
+
+define i32 @sink_acyclic_diamond(i1 %cond1, i1 %cond2, i32 %x, i32 %y) {
+; CHECK-LABEL: @sink_acyclic_diamond(
+; CHECK-NEXT:  entry:
+; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[X:%.*]], [[Y:%.*]]
+; CHECK-NEXT:    br i1 [[COND1:%.*]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
+; CHECK:       left:
+; CHECK-NEXT:    br label [[MERGE:%.*]]
+; CHECK:       right:
+; CHECK-NEXT:    br label [[MERGE]]
+; CHECK:       merge:
+; CHECK-NEXT:    call void @use(i32 [[ADD]])
+; CHECK-NEXT:    br i1 [[COND2:%.*]], label [[EXIT1:%.*]], label [[EXIT2:%.*]]
+; CHECK:       exit1:
+; CHECK-NEXT:    ret i32 1
+; CHECK:       exit2:
+; CHECK-NEXT:    ret i32 0
+;
+entry:
+  %add = add i32 %x, %y
+  br i1 %cond1, label %left, label %right
+
+left:
+  br label %merge
+
+right:
+  br label %merge
+
+merge:
+  call void @use(i32 %add)
+  br i1 %cond2, label %exit1, label %exit2
+
+exit1:
+  ret i32 1
+
+exit2:
+  ret i32 0
+}
+
+define i32 @sink_acyclic_nested_diamond(i1 %cond1, i1 %cond2, i1 %cond3, i32 %x, i32 %y) {
+; CHECK-LABEL: @sink_acyclic_nested_diamond(
+; CHECK-NEXT:  entry:
+; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[X:%.*]], [[Y:%.*]]
+; CHECK-NEXT:    br i1 [[COND1:%.*]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
+; CHECK:       left:
+; CHECK-NEXT:    br i1 [[COND2:%.*]], label [[LEFT_A:%.*]], label [[LEFT_B:%.*]]
+; CHECK:       left.a:
+; CHECK-NEXT:    br label [[MERGE:%.*]]
+; CHECK:       left.b:
+; CHECK-NEXT:    br label [[MERGE]]
+; CHECK:       right:
+; CHECK-NEXT:    br label [[MERGE]]
+; CHECK:       merge:
+; CHECK-NEXT:    call void @use(i32 [[ADD]])
+; CHECK-NEXT:    br i1 [[COND3:%.*]], label [[EXIT1:%.*]], label [[EXIT2:%.*]]
+; CHECK:       exit1:
+; CHECK-NEXT:    ret i32 1
+; CHECK:       exit2:
+; CHECK-NEXT:    ret i32 0
+;
+entry:
+  %add = add i32 %x, %y
+  br i1 %cond1, label %left, label %right
+
+left:
+  br i1 %cond2, label %left.a, label %left.b
+
+left.a:
+  br label %merge
+
+left.b:
+  br label %merge
+
+right:
+  br label %merge
+
+merge:
+  call void @use(i32 %add)
+  br i1 %cond3, label %exit1, label %exit2
+
+exit1:
+  ret i32 1
+
+exit2:
+  ret i32 0
+}
+
+define i32 @sink_across_intrinsic(i1 %cond1, i1 %cond2, i32 %x, i32 %y, ptr %p) {
+; CHECK-LABEL: @sink_across_intrinsic(
+; CHECK-NEXT:  entry:
+; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[X:%.*]], [[Y:%.*]]
+; CHECK-NEXT:    br i1 [[COND1:%.*]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
+; CHECK:       left:
+; CHECK-NEXT:    [[M:%.*]] = call i32 @llvm.smax.i32(i32 [[X]], i32 0)
+; CHECK-NEXT:    store i32 [[M]], ptr [[P:%.*]], align 4
+; CHECK-NEXT:    br label [[MERGE:%.*]]
+; CHECK:       right:
+; CHECK-NEXT:    br label [[MERGE]]
+; CHECK:       merge:
+; CHECK-NEXT:    call void @use(i32 [[ADD]])
+; CHECK-NEXT:    br i1 [[COND2:%.*]], label [[EXIT1:%.*]], label [[EXIT2:%.*]]
+; CHECK:       exit1:
+; CHECK-NEXT:    ret i32 1
+; CHECK:       exit2:
+; CHECK-NEXT:    ret i32 0
+;
+entry:
+  %add = add i32 %x, %y
+  br i1 %cond1, label %left, label %right
+
+left:
+  %m = call i32 @llvm.smax.i32(i32 %x, i32 0)
+  store i32 %m, ptr %p
+  br label %merge
+
+right:
+  br label %merge
+
+merge:
+  call void @use(i32 %add)
+  br i1 %cond2, label %exit1, label %exit2
+
+exit1:
+  ret i32 1
+
+exit2:
+  ret i32 0
+}
+
+define i32 @sink_invariant_load_across_diamond(i1 %cond1, i1 %cond2, ptr %p, ptr %p1) {
+; CHECK-LABEL: @sink_invariant_load_across_diamond(
+; CHECK-NEXT:  entry:
+; CHECK-NEXT:    [[V:%.*]] = load i32, ptr [[P:%.*]], align 4, !invariant.load [[META0]]
+; CHECK-NEXT:    br i1 [[COND1:%.*]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
+; CHECK:       left:
+; CHECK-NEXT:    store i32 1, ptr [[P1:%.*]], align 4
+; CHECK-NEXT:    br label [[MERGE:%.*]]
+; CHECK:       right:
+; CHECK-NEXT:    br label [[MERGE]]
+; CHECK:       merge:
+; CHECK-NEXT:    call void @use(i32 [[V]])
+; CHECK-NEXT:    br i1 [[COND2:%.*]], label [[EXIT1:%.*]], label [[EXIT2:%.*]]
+; CHECK:       exit1:
+; CHECK-NEXT:    ret i32 1
+; CHECK:       exit2:
+; CHECK-NEXT:    ret i32 0
+;
+entry:
+  %v = load i32, ptr %p, !invariant.load !0
+  br i1 %cond1, label %left, label %right
+
+left:
+  store i32 1, ptr %p1
+  br label %merge
+
+right:
+  br label %merge
+
+merge:
+  call void @use(i32 %v)
+  br i1 %cond2, label %exit1, label %exit2
+
+exit1:
+  ret i32 1
+
+exit2:
+  ret i32 0
+}
+
+define i32 @no_sink_load_across_diamond(i1 %cond1, i1 %cond2, ptr %p, ptr %p1) {
+; CHECK-LABEL: @no_sink_load_across_diamond(
+; CHECK-NEXT:  entry:
+; CHECK-NEXT:    [[V:%.*]] = load i32, ptr [[P:%.*]], align 4
+; CHECK-NEXT:    br i1 [[COND1:%.*]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
+; CHECK:       left:
+; CHECK-NEXT:    store i32 1, ptr [[P1:%.*]], align 4
+; CHECK-NEXT:    br label [[MERGE:%.*]]
+; CHECK:       right:
+; CHECK-NEXT:    br label [[MERGE]]
+; CHECK:       merge:
+; CHECK-NEXT:    call void @use(i32 [[V]])
+; CHECK-NEXT:    br i1 [[COND2:%.*]], label [[EXIT1:%.*]], label [[EXIT2:%.*]]
+; CHECK:       exit1:
+; CHECK-NEXT:    ret i32 1
+; CHECK:       exit2:
+; CHECK-NEXT:    ret i32 0
+;
+entry:
+  %v = load i32, ptr %p
+  br i1 %cond1, label %left, label %right
+
+left:
+  store i32 1, ptr %p1
+  br label %merge
+
+right:
+  br label %merge
+
+merge:
+  call void @use(i32 %v)
+  br i1 %cond2, label %exit1, label %exit2
+
+exit1:
+  ret i32 1
+
+exit2:
+  ret i32 0
+}
+
+define i32 @sink_loop_header_to_latch(i32 %x, i32 %n) {
+; CHECK-LABEL: @sink_loop_header_to_latch(
+; CHECK-NEXT:  entry:
+; CHECK-NEXT:    br label [[LOOP:%.*]]
+; CHECK:       loop:
+; CHECK-NEXT:    [[IV:%.*]] = phi i32 [ 0, [[ENTRY:%.*]] ], [ [[IV_NEXT:%.*]], [[LATCH:%.*]] ]
+; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[IV]], [[X:%.*]]
+; CHECK-NEXT:    [[COND:%.*]] = icmp eq i32 [[IV]], 0
+; CHECK-NEXT:    br i1 [[COND]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
+; CHECK:       left:
+; CHECK-NEXT:    br label [[LATCH]]
+; CHECK:       right:
+; CHECK-NEXT:    br label [[LATCH]]
+; CHECK:       latch:
+; CHECK-NEXT:    call void @use(i32 [[ADD]])
+; CHECK-NEXT:    [[IV_NEXT]] = add nuw i32 [[IV]], 1
+; CHECK-NEXT:    [[CMP:%.*]] = icmp ult i32 [[IV_NEXT]], [[N:%.*]]
+; CHECK-NEXT:    br i1 [[CMP]], label [[LOOP]], label [[EXIT:%.*]]
+; CHECK:       exit:
+; CHECK-NEXT:    ret i32 0
+;
+entry:
+  br label %loop
+
+loop:
+  %iv = phi i32 [ 0, %entry ], [ %iv.next, %latch ]
+  %add = add i32 %iv, %x
+  %cond = icmp eq i32 %iv, 0
+  br i1 %cond, label %left, label %right
+
+left:
+  br label %latch
+
+right:
+  br label %latch
+
+latch:
+  call void @use(i32 %add)
+  %iv.next = add nuw i32 %iv, 1
+  %cmp = icmp ult i32 %iv.next, %n
+  br i1 %cmp, label %loop, label %exit
+
+exit:
+  ret i32 0
+}
+
+define i32 @no_sink_into_loop(i32 %x, i32 %y, i32 %n) {
+; CHECK-LABEL: @no_sink_into_loop(
+; CHECK-NEXT:  entry:
+; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[X:%.*]], [[Y:%.*]]
+; CHECK-NEXT:    br label [[LOOP:%.*]]
+; CHECK:       loop:
+; CHECK-NEXT:    [[IV:%.*]] = phi i32 [ 0, [[ENTRY:%.*]] ], [ [[IV_NEXT:%.*]], [[BODY:%.*]] ]
+; CHECK-NEXT:    [[CMP:%.*]] = icmp ult i32 [[IV]], [[N:%.*]]
+; CHECK-NEXT:    br i1 [[CMP]], label [[BODY]], label [[EXIT:%.*]]
+; CHECK:       body:
+; CHECK-NEXT:    [[IV_NEXT]] = add nuw i32 [[IV]], 1
+; CHECK-NEXT:    call void @use(i32 [[ADD]])
+; CHECK-NEXT:    br label [[LOOP]]
+; CHECK:       exit:
+; CHECK-NEXT:    ret i32 0
+;
+entry:
+  %add = add i32 %x, %y
+  br label %loop
+
+loop:
+  %iv = phi i32 [ 0, %entry ], [ %iv.next, %body ]
+  %iv.next = add nuw i32 %iv, 1
+  %cmp = icmp ult i32 %iv, %n
+  br i1 %cmp, label %body, label %exit
+
+body:
+  call void @use(i32 %add)
+  br label %loop
+
+exit:
+  ret i32 0
+}
+
+define i32 @no_sink_across_call(i1 %cond1, i1 %cond2, i32 %x, i32 %y) {
+; CHECK-LABEL: @no_sink_across_call(
+; CHECK-NEXT:  entry:
+; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[X:%.*]], [[Y:%.*]]
+; CHECK-NEXT:    br i1 [[COND1:%.*]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
+; CHECK:       left:
+; CHECK-NEXT:    call void @fn()
+; CHECK-NEXT:    br label [[MERGE:%.*]]
+; CHECK:       right:
+; CHECK-NEXT:    br label [[MERGE]]
+; CHECK:       merge:
+; CHECK-NEXT:    call void @use(i32 [[ADD]])
+; CHECK-NEXT:    br i1 [[COND2:%.*]], label [[EXIT1:%.*]], label [[EXIT2:%.*]]
+; CHECK:       exit1:
+; CHECK-NEXT:    ret i32 1
+; CHECK:       exit2:
+; CHECK-NEXT:    ret i32 0
+;
+entry:
+  %add = add i32 %x, %y
+  br i1 %cond1, label %left, label %right
+
+left:
+  call void @fn()
+  br label %merge
+
+right:
+  br label %merge
+
+merge:
+  call void @use(i32 %add)
+  br i1 %cond2, label %exit1, label %exit2
+
+exit1:
+  ret i32 1
+
+exit2:
+  ret i32 0
+}
+
+define i32 @no_sink_across_call_in_src(i1 %cond1, i1 %cond2, i32 %x, i32 %y) {
+; CHECK-LABEL: @no_sink_across_call_in_src(
+; CHECK-NEXT:  entry:
+; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[X:%.*]], [[Y:%.*]]
+; CHECK-NEXT:    call void @fn()
+; CHECK-NEXT:    br i1 [[COND1:%.*]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
+; CHECK:       left:
+; CHECK-NEXT:    br label [[MERGE:%.*]]
+; CHECK:       right:
+; CHECK-NEXT:    br label [[MERGE]]
+; CHECK:       merge:
+; CHECK-NEXT:    call void @use(i32 [[ADD]])
+; CHECK-NEXT:    br i1 [[COND2:%.*]], label [[EXIT1:%.*]], label [[EXIT2:%.*]]
+; CHECK:       exit1:
+; CHECK-NEXT:    ret i32 1
+; CHECK:       exit2:
+; CHECK-NEXT:    ret i32 0
+;
+entry:
+  %add = add i32 %x, %y
+  call void @fn()
+  br i1 %cond1, label %left, label %right
+
+left:
+  br label %merge
+
+right:
+  br label %merge
+
+merge:
+  call void @use(i32 %add)
+  br i1 %cond2, label %exit1, label %exit2
+
+exit1:
+  ret i32 1
+
+exit2:
+  ret i32 0
+}
+
+define i32 @no_sink_across_side_exit(i1 %cond1, i1 %cond2, i1 %cond3, i32 %x, i32 %y) {
+; CHECK-LABEL: @no_sink_across_side_exit(
+; CHECK-NEXT:  entry:
+; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[X:%.*]], [[Y:%.*]]
+; CHECK-NEXT:    br i1 [[COND1:%.*]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
+; CHECK:       left:
+; CHECK-NEXT:    br i1 [[COND2:%.*]], label [[MERGE:%.*]], label [[EARLY:%.*]]
+; CHECK:       right:
+; CHECK-NEXT:    br label [[MERGE]]
+; CHECK:       early:
+; CHECK-NEXT:    ret i32 0
+; CHECK:       merge:
+; CHECK-NEXT:    call void @use(i32 [[ADD]])
+; CHECK-NEXT:    br i1 [[COND3:%.*]], label [[EXIT1:%.*]], label [[EXIT2:%.*]]
+; CHECK:       exit1:
+; CHECK-NEXT:    ret i32 1
+; CHECK:       exit2:
+; CHECK-NEXT:    ret i32 0
+;
+entry:
+  %add = add i32 %x, %y
+  br i1 %cond1, label %left, label %right
+
+left:
+  br i1 %cond2, label %merge, label %early
+
+right:
+  br label %merge
+
+early:
+  ret i32 0
+
+merge:
+  call void @use(i32 %add)
+  br i1 %cond3, label %exit1, label %exit2
+
+exit1:
+  ret i32 1
+
+exit2:
+  ret i32 0
+}
+
+define i32 @no_sink_irreducible_loop(i1 %cond1, i1 %cond2, i32 %x, i32 %y) {
+; CHECK-LABEL: @no_sink_irreducible_loop(
+; CHECK-NEXT:  entry:
+; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[X:%.*]], [[Y:%.*]]
+; CHECK-NEXT:    br i1 [[COND1:%.*]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
+; CHECK:       left:
+; CHECK-NEXT:    br label [[MERGE:%.*]]
+; CHECK:       right:
+; CHECK-NEXT:    br label [[MERGE]]
+; CHECK:       merge:
+; CHECK-NEXT:    call void @use(i32 [[ADD]])
+; CHECK-NEXT:    br i1 [[COND2:%.*]], label [[LEFT]], label [[EXIT:%.*]]
+; CHECK:       exit:
+; CHECK-NEXT:    ret i32 0
+;
+entry:
+  %add = add i32 %x, %y
+  br i1 %cond1, label %left, label %right
+
+left:
+  br label %merge
+
+right:
+  br label %merge
+
+merge:
+  call void @use(i32 %add)
+  br i1 %cond2, label %left, label %exit
+
+exit:
+  ret i32 0
+}
+
+define i32 @no_sink_across_inner_loop(i1 %cond1, i1 %cond2, i1 %cond3, i32 %x, i32 %y) {
+; CHECK-LABEL: @no_sink_across_inner_loop(
+; CHECK-NEXT:  entry:
+; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[X:%.*]], [[Y:%.*]]
+; CHECK-NEXT:    br i1 [[COND1:%.*]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
+; CHECK:       left:
+; CHECK-NEXT:    br label [[INNER:%.*]]
+; CHECK:       inner:
+; CHECK-NEXT:    br i1 [[COND2:%.*]], label [[INNER]], label [[MERGE:%.*]]
+; CHECK:       right:
+; CHECK-NEXT:    br label [[MERGE]]
+; CHECK:       merge:
+; CHECK-NEXT:    call void @use(i32 [[ADD]])
+; CHECK-NEXT:    br i1 [[COND3:%.*]], label [[EXIT1:%.*]], label [[EXIT2:%.*]]
+; CHECK:       exit1:
+; CHECK-NEXT:    ret i32 1
+; CHECK:       exit2:
+; CHECK-NEXT:    ret i32 0
+;
+entry:
+  %add = add i32 %x, %y
+  br i1 %cond1, label %left, label %right
+
+left:
+  br label %inner
+
+inner:
+  br i1 %cond2, label %inner, label %merge
+
+right:
+  br label %merge
+
+merge:
+  call void @use(i32 %add)
+  br i1 %cond3, label %exit1, label %exit2
+
+exit1:
+  ret i32 1
+
+exit2:
+  ret i32 0
+}
+
+define i32 @no_sink_exceeds_max_blocks(i1 %c0, i1 %cond_out, i32 %x, i32 %y) {
+; CHECK-LABEL: @no_sink_exceeds_max_blocks(
+; CHECK-NEXT:  entry:
+; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[X:%.*]], [[Y:%.*]]
+; CHECK-NEXT:    br label [[B0:%.*]]
+; CHECK:       b0:
+; CHECK-NEXT:    br label [[B1:%.*]]
+; CHECK:       b1:
+; CHECK-NEXT:    br label [[B2:%.*]]
+; CHECK:       b2:
+; CHECK-NEXT:    br label [[B3:%.*]]
+; CHECK:       b3:
+; CHECK-NEXT:    br label [[B4:%.*]]
+; CHECK:       b4:
+; CHECK-NEXT:    br label [[B5:%.*]]
+; CHECK:       b5:
+; CHECK-NEXT:    br label [[B6:%.*]]
+; CHECK:       b6:
+; CHECK-NEXT:    br label [[B7:%.*]]
+; CHECK:       b7:
+; CHECK-NEXT:    br label [[B8:%.*]]
+; CHECK:       b8:
+; CHECK-NEXT:    br label [[B9:%.*]]
+; CHECK:       b9:
+; CHECK-NEXT:    br label [[B10:%.*]]
+; CHECK:       b10:
+; CHECK-NEXT:    br label [[B11:%.*]]
+; CHECK:       b11:
+; CHECK-NEXT:    br label [[B12:%.*]]
+; CHECK:       b12:
+; CHECK-NEXT:    br label [[B13:%.*]]
+; CHECK:       b13:
+; CHECK-NEXT:    br label [[B14:%.*]]
+; CHECK:       b14:
+; CHECK-NEXT:    br i1 [[C0:%.*]], label [[B15:%.*]], label [[MERGE:%.*]]
+; CHECK:       b15:
+; CHECK-NEXT:    br label [[MERGE]]
+; CHECK:       merge:
+; CHECK-NEXT:    call void @use(i32 [[ADD]])
+; CHECK-NEXT:    br i1 [[COND_OUT:%.*]], label [[EXIT1:%.*]], label [[EXIT2:%.*]]
+; CHECK:       exit1:
+; CHECK-NEXT:    ret i32 1
+; CHECK:       exit2:
+; CHECK-NEXT:    ret i32 0
+;
+entry:
+  %add = add i32 %x, %y
+  br label %b0
+
+b0:
+  br label %b1
+
+b1:
+  br label %b2
+
+b2:
+  br label %b3
+
+b3:
+  br label %b4
+
+b4:
+  br label %b5
+
+b5:
+  br label %b6
+
+b6:
+  br label %b7
+
+b7:
+  br label %b8
+
+b8:
+  br label %b9
+
+b9:
+  br label %b10
+
+b10:
+  br label %b11
+
+b11:
+  br label %b12
+
+b12:
+  br label %b13
+
+b13:
+  br label %b14
+
+b14:
+  br i1 %c0, label %b15, label %merge
+
+b15:
+  br label %merge
+
+merge:
+  call void @use(i32 %add)
+  br i1 %cond_out, label %exit1, label %exit2
+
+exit1:
+  ret i32 1
+
+exit2:
+  ret i32 0
+}
 
 !0 = !{}
