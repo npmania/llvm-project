@@ -12,6 +12,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Scalar/Sink.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -26,22 +29,34 @@ using namespace llvm;
 #define DEBUG_TYPE "sink"
 
 STATISTIC(NumSunk, "Number of instructions sunk");
-STATISTIC(NumSinkIter, "Number of sinking iterations");
 
-static bool isSafeToMove(Instruction *Inst, AliasAnalysis &AA,
-                         SmallPtrSetImpl<Instruction *> &Stores) {
-
-  if (Inst->mayWriteToMemory()) {
-    Stores.insert(Inst);
-    return false;
-  }
-
+static bool isSafeToSinkStructurally(const Instruction *Inst) {
   // Don't sink static alloca instructions.  CodeGen assumes allocas outside the
   // entry block are dynamically sized stack objects.
-  if (AllocaInst *AI = dyn_cast<AllocaInst>(Inst))
+  if (const auto *AI = dyn_cast<AllocaInst>(Inst))
     if (AI->isStaticAlloca())
       return false;
 
+  if (Inst->isTerminator() || isa<PHINode>(Inst) || Inst->isEHPad() ||
+      Inst->mayThrow() || !Inst->willReturn())
+    return false;
+
+  if (const auto *Call = dyn_cast<CallBase>(Inst))
+    // Convergent operations cannot be made control-dependent on additional
+    // values.
+    if (Call->isConvergent())
+      return false;
+
+  return true;
+}
+
+static bool canMovePastStores(Instruction *Inst,
+                              function_ref<AAResults &()> GetAA,
+                              ArrayRef<Instruction *> Stores) {
+  if (Stores.empty())
+    return true;
+
+  AAResults &AA = GetAA();
   if (LoadInst *L = dyn_cast<LoadInst>(Inst)) {
     MemoryLocation Loc = MemoryLocation::get(L);
     for (Instruction *S : Stores)
@@ -49,20 +64,10 @@ static bool isSafeToMove(Instruction *Inst, AliasAnalysis &AA,
         return false;
   }
 
-  if (Inst->isTerminator() || isa<PHINode>(Inst) || Inst->isEHPad() ||
-      Inst->mayThrow() || !Inst->willReturn())
-    return false;
-
-  if (auto *Call = dyn_cast<CallBase>(Inst)) {
-    // Convergent operations cannot be made control-dependent on additional
-    // values.
-    if (Call->isConvergent())
-      return false;
-
+  if (auto *Call = dyn_cast<CallBase>(Inst))
     for (Instruction *S : Stores)
       if (isModSet(AA.getModRefInfo(S, Call)))
         return false;
-  }
 
   return true;
 }
@@ -70,7 +75,8 @@ static bool isSafeToMove(Instruction *Inst, AliasAnalysis &AA,
 /// IsAcceptableTarget - Return true if it is possible to sink the instruction
 /// in the specified basic block.
 static bool IsAcceptableTarget(Instruction *Inst, BasicBlock *SuccToSinkTo,
-                               DominatorTree &DT, LoopInfo &LI) {
+                               DominatorTree &DT,
+                               function_ref<LoopInfo &()> GetLI) {
   assert(Inst && "Instruction to be sunk is null");
   assert(SuccToSinkTo && "Candidate sink target is null");
 
@@ -90,6 +96,7 @@ static bool IsAcceptableTarget(Instruction *Inst, BasicBlock *SuccToSinkTo,
       return false;
 
     // Don't sink instructions into a loop.
+    LoopInfo &LI = GetLI();
     Loop *succ = LI.getLoopFor(SuccToSinkTo);
     Loop *cur = LI.getLoopFor(Inst->getParent());
     if (succ != nullptr && succ != cur)
@@ -101,13 +108,12 @@ static bool IsAcceptableTarget(Instruction *Inst, BasicBlock *SuccToSinkTo,
 
 /// SinkInstruction - Determine whether it is safe to sink the specified machine
 /// instruction out of its current block into a successor.
-static bool SinkInstruction(Instruction *Inst,
-                            SmallPtrSetImpl<Instruction *> &Stores,
-                            DominatorTree &DT, LoopInfo &LI, AAResults &AA) {
-
-  // Check if it's safe to move the instruction.
-  if (!isSafeToMove(Inst, AA, Stores))
-    return false;
+static bool SinkInstruction(Instruction *Inst, DominatorTree &DT,
+                            function_ref<LoopInfo &()> GetLI,
+                            function_ref<AAResults &()> GetAA,
+                            SmallVectorImpl<Instruction *> &Stores,
+                            BasicBlock::iterator &ScannedUpTo,
+                            SmallSetVector<BasicBlock *, 8> &RetryBlocks) {
 
   // FIXME: This should include support for sinking instructions within the
   // block they are currently in to shorten the live ranges.  We often get
@@ -117,11 +123,9 @@ static bool SinkInstruction(Instruction *Inst,
   // "x = y + z" down if it kills y and z would increase the live ranges of y
   // and z and only shrink the live range of x.
 
-  // SuccToSinkTo - This is the successor to sink this instruction to, once we
-  // decide.
+  // Find the nearest common dominator of all users as the candidate before
+  // querying expensive instruction properties or memory aliasing.
   BasicBlock *SuccToSinkTo = nullptr;
-
-  // Find the nearest common dominator of all users as the candidate.
   BasicBlock *BB = Inst->getParent();
   for (Use &U : Inst->uses()) {
     Instruction *UseInst = cast<Instruction>(U.getUser());
@@ -132,6 +136,8 @@ static bool SinkInstruction(Instruction *Inst,
       unsigned Num = PHINode::getIncomingValueNumForOperand(U.getOperandNo());
       UseBlock = PN->getIncomingBlock(Num);
     }
+    if (UseBlock == BB)
+      return false;
     // Don't worry about dead users.
     if (!DT.isReachableFromEntry(UseBlock))
       continue;
@@ -140,21 +146,36 @@ static bool SinkInstruction(Instruction *Inst,
       SuccToSinkTo = DT.findNearestCommonDominator(SuccToSinkTo, UseBlock);
     else
       SuccToSinkTo = UseBlock;
-  }
-
-  if (SuccToSinkTo) {
-    // The nearest common dominator may be in a parent loop of BB, which may not
-    // be beneficial. Find an ancestor.
-    while (SuccToSinkTo != BB &&
-           !IsAcceptableTarget(Inst, SuccToSinkTo, DT, LI))
-      SuccToSinkTo = DT.getNode(SuccToSinkTo)->getIDom()->getBlock();
     if (SuccToSinkTo == BB)
-      SuccToSinkTo = nullptr;
+      return false;
   }
 
-  // If we couldn't find a block to sink to, ignore this instruction.
   if (!SuccToSinkTo)
     return false;
+
+  if (Inst->mayWriteToMemory() || !isSafeToSinkStructurally(Inst))
+    return false;
+
+  // The nearest common dominator may be in a parent loop of BB, which may not
+  // be beneficial. Find an ancestor.
+  while (SuccToSinkTo != BB &&
+         !IsAcceptableTarget(Inst, SuccToSinkTo, DT, GetLI))
+    SuccToSinkTo = DT.getNode(SuccToSinkTo)->getIDom()->getBlock();
+
+  // If we couldn't find a block to sink to, ignore this instruction.
+  if (SuccToSinkTo == BB)
+    return false;
+
+  if (Inst->mayReadFromMemory()) {
+    BasicBlock::iterator AfterInst = std::next(Inst->getIterator());
+    while (ScannedUpTo != AfterInst) {
+      --ScannedUpTo;
+      if (ScannedUpTo->mayWriteToMemory())
+        Stores.push_back(&*ScannedUpTo);
+    }
+    if (!canMovePastStores(Inst, GetAA, Stores))
+      return false;
+  }
 
   LLVM_DEBUG(dbgs() << "Sink" << *Inst << " (";
              Inst->getParent()->printAsOperand(dbgs(), false); dbgs() << " -> ";
@@ -168,23 +189,33 @@ static bool SinkInstruction(Instruction *Inst,
 
   // Move the instruction.
   Inst->moveBefore(SuccToSinkTo->getFirstInsertionPt());
+  if (Inst->mayReadFromMemory() &&
+      !Inst->hasMetadata(LLVMContext::MD_invariant_load) &&
+      !DT.getNode(SuccToSinkTo)->isLeaf())
+    RetryBlocks.insert(SuccToSinkTo);
   return true;
 }
 
-static bool ProcessBlock(BasicBlock &BB, DominatorTree &DT, LoopInfo &LI,
-                         AAResults &AA) {
+static bool ProcessBlock(BasicBlock &BB, DominatorTree &DT,
+                         function_ref<LoopInfo &()> GetLI,
+                         function_ref<AAResults &()> GetAA,
+                         SmallSetVector<BasicBlock *, 8> &RetryBlocks) {
   // Don't bother sinking code out of unreachable blocks. In addition to being
   // unprofitable, it can also lead to infinite looping, because in an
   // unreachable loop there may be nowhere to stop.
-  if (!DT.isReachableFromEntry(&BB)) return false;
+  if (!DT.isReachableFromEntry(&BB))
+    return false;
+
+  // Walk the basic block bottom-up starting right before the terminator.
+  BasicBlock::iterator I = BB.getTerminator()->getIterator();
+  if (I == BB.begin())
+    return false;
+  BasicBlock::iterator ScannedUpTo = I;
+  --I;
 
   bool MadeChange = false;
-
-  // Walk the basic block bottom-up.  Remember if we saw a store.
-  BasicBlock::iterator I = BB.end();
-  --I;
   bool ProcessedBegin = false;
-  SmallPtrSet<Instruction *, 8> Stores;
+  SmallVector<Instruction *, 8> Stores;
   do {
     Instruction *Inst = &*I; // The instruction to sink.
 
@@ -194,10 +225,14 @@ static bool ProcessBlock(BasicBlock &BB, DominatorTree &DT, LoopInfo &LI,
     if (!ProcessedBegin)
       --I;
 
-    if (isa<PseudoProbeInst>(Inst))
+    if (isa<PHINode>(Inst))
+      break;
+
+    if (Inst->use_empty() || isa<PseudoProbeInst>(Inst))
       continue;
 
-    if (SinkInstruction(Inst, Stores, DT, LI, AA)) {
+    if (SinkInstruction(Inst, DT, GetLI, GetAA, Stores, ScannedUpTo,
+                        RetryBlocks)) {
       ++NumSunk;
       MadeChange = true;
     }
@@ -208,29 +243,55 @@ static bool ProcessBlock(BasicBlock &BB, DominatorTree &DT, LoopInfo &LI,
   return MadeChange;
 }
 
-static bool iterativelySinkInstructions(Function &F, DominatorTree &DT,
-                                        LoopInfo &LI, AAResults &AA) {
-  bool MadeChange, EverMadeChange = false;
+static bool sinkInstructions(DominatorTree &DT,
+                             function_ref<LoopInfo &()> GetLI,
+                             function_ref<AAResults &()> GetAA) {
+  DomTreeNode *Root = DT.getRootNode();
+  if (!Root || Root->isLeaf())
+    return false;
 
-  do {
-    MadeChange = false;
-    LLVM_DEBUG(dbgs() << "Sinking iteration " << NumSinkIter << "\n");
-    // Process all basic blocks.
-    for (BasicBlock &I : F)
-      MadeChange |= ProcessBlock(I, DT, LI, AA);
-    EverMadeChange |= MadeChange;
-    NumSinkIter++;
-  } while (MadeChange);
-
+  bool EverMadeChange = false;
+  SmallSetVector<BasicBlock *, 8> RetryBlocks;
+  SmallVector<std::pair<DomTreeNode *, DomTreeNode::const_iterator>, 32> Stack;
+  Stack.emplace_back(Root, Root->begin());
+  while (!Stack.empty()) {
+    auto &[Node, ChildIt] = Stack.back();
+    if (ChildIt != Node->end()) {
+      DomTreeNode *Child = *ChildIt++;
+      if (!Child->isLeaf())
+        Stack.emplace_back(Child, Child->begin());
+      continue;
+    }
+    BasicBlock *BB = Node->getBlock();
+    Stack.pop_back();
+    EverMadeChange |= ProcessBlock(*BB, DT, GetLI, GetAA, RetryBlocks);
+    while (!RetryBlocks.empty()) {
+      BasicBlock *RetryBB = RetryBlocks.pop_back_val();
+      EverMadeChange |= ProcessBlock(*RetryBB, DT, GetLI, GetAA, RetryBlocks);
+    }
+  }
   return EverMadeChange;
 }
 
 PreservedAnalyses SinkingPass::run(Function &F, FunctionAnalysisManager &AM) {
-  auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
-  auto &LI = AM.getResult<LoopAnalysis>(F);
-  auto &AA = AM.getResult<AAManager>(F);
+  if (F.empty() || std::next(F.begin()) == F.end())
+    return PreservedAnalyses::all();
 
-  if (!iterativelySinkInstructions(F, DT, LI, AA))
+  auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
+  LoopInfo *LI = nullptr;
+  AAResults *AA = nullptr;
+  auto GetLI = [&]() -> LoopInfo & {
+    if (!LI)
+      LI = &AM.getResult<LoopAnalysis>(F);
+    return *LI;
+  };
+  auto GetAA = [&]() -> AAResults & {
+    if (!AA)
+      AA = &AM.getResult<AAManager>(F);
+    return *AA;
+  };
+
+  if (!sinkInstructions(DT, GetLI, GetAA))
     return PreservedAnalyses::all();
 
   PreservedAnalyses PA;
@@ -247,11 +308,18 @@ namespace {
     }
 
     bool runOnFunction(Function &F) override {
-      auto &DT = getAnalysis<DominatorTreeWrapperPass>().getDomTree();
-      auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
-      auto &AA = getAnalysis<AAResultsWrapperPass>().getAAResults();
+      if (F.empty() || std::next(F.begin()) == F.end())
+        return false;
 
-      return iterativelySinkInstructions(F, DT, LI, AA);
+      auto &DT = getAnalysis<DominatorTreeWrapperPass>().getDomTree();
+      auto GetLI = [&]() -> LoopInfo & {
+        return getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
+      };
+      auto GetAA = [&]() -> AAResults & {
+        return getAnalysis<AAResultsWrapperPass>().getAAResults();
+      };
+
+      return sinkInstructions(DT, GetLI, GetAA);
     }
 
     void getAnalysisUsage(AnalysisUsage &AU) const override {
