@@ -386,13 +386,13 @@ declare i32 @llvm.smax.i32(i32, i32)
 define i32 @sink_acyclic_diamond(i1 %cond1, i1 %cond2, i32 %x, i32 %y) {
 ; CHECK-LABEL: @sink_acyclic_diamond(
 ; CHECK-NEXT:  entry:
-; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[X:%.*]], [[Y:%.*]]
 ; CHECK-NEXT:    br i1 [[COND1:%.*]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
 ; CHECK:       left:
 ; CHECK-NEXT:    br label [[MERGE:%.*]]
 ; CHECK:       right:
 ; CHECK-NEXT:    br label [[MERGE]]
 ; CHECK:       merge:
+; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[X:%.*]], [[Y:%.*]]
 ; CHECK-NEXT:    call void @use(i32 [[ADD]])
 ; CHECK-NEXT:    br i1 [[COND2:%.*]], label [[EXIT1:%.*]], label [[EXIT2:%.*]]
 ; CHECK:       exit1:
@@ -424,7 +424,6 @@ exit2:
 define i32 @sink_acyclic_nested_diamond(i1 %cond1, i1 %cond2, i1 %cond3, i32 %x, i32 %y) {
 ; CHECK-LABEL: @sink_acyclic_nested_diamond(
 ; CHECK-NEXT:  entry:
-; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[X:%.*]], [[Y:%.*]]
 ; CHECK-NEXT:    br i1 [[COND1:%.*]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
 ; CHECK:       left:
 ; CHECK-NEXT:    br i1 [[COND2:%.*]], label [[LEFT_A:%.*]], label [[LEFT_B:%.*]]
@@ -435,6 +434,7 @@ define i32 @sink_acyclic_nested_diamond(i1 %cond1, i1 %cond2, i1 %cond3, i32 %x,
 ; CHECK:       right:
 ; CHECK-NEXT:    br label [[MERGE]]
 ; CHECK:       merge:
+; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[X:%.*]], [[Y:%.*]]
 ; CHECK-NEXT:    call void @use(i32 [[ADD]])
 ; CHECK-NEXT:    br i1 [[COND3:%.*]], label [[EXIT1:%.*]], label [[EXIT2:%.*]]
 ; CHECK:       exit1:
@@ -472,15 +472,15 @@ exit2:
 define i32 @sink_across_intrinsic(i1 %cond1, i1 %cond2, i32 %x, i32 %y, ptr %p) {
 ; CHECK-LABEL: @sink_across_intrinsic(
 ; CHECK-NEXT:  entry:
-; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[X:%.*]], [[Y:%.*]]
 ; CHECK-NEXT:    br i1 [[COND1:%.*]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
 ; CHECK:       left:
-; CHECK-NEXT:    [[M:%.*]] = call i32 @llvm.smax.i32(i32 [[X]], i32 0)
+; CHECK-NEXT:    [[M:%.*]] = call i32 @llvm.smax.i32(i32 [[X:%.*]], i32 0)
 ; CHECK-NEXT:    store i32 [[M]], ptr [[P:%.*]], align 4
 ; CHECK-NEXT:    br label [[MERGE:%.*]]
 ; CHECK:       right:
 ; CHECK-NEXT:    br label [[MERGE]]
 ; CHECK:       merge:
+; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[X]], [[Y:%.*]]
 ; CHECK-NEXT:    call void @use(i32 [[ADD]])
 ; CHECK-NEXT:    br i1 [[COND2:%.*]], label [[EXIT1:%.*]], label [[EXIT2:%.*]]
 ; CHECK:       exit1:
@@ -514,7 +514,6 @@ exit2:
 define i32 @sink_invariant_load_across_diamond(i1 %cond1, i1 %cond2, ptr %p, ptr %p1) {
 ; CHECK-LABEL: @sink_invariant_load_across_diamond(
 ; CHECK-NEXT:  entry:
-; CHECK-NEXT:    [[V:%.*]] = load i32, ptr [[P:%.*]], align 4, !invariant.load [[META0]]
 ; CHECK-NEXT:    br i1 [[COND1:%.*]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
 ; CHECK:       left:
 ; CHECK-NEXT:    store i32 1, ptr [[P1:%.*]], align 4
@@ -522,6 +521,7 @@ define i32 @sink_invariant_load_across_diamond(i1 %cond1, i1 %cond2, ptr %p, ptr
 ; CHECK:       right:
 ; CHECK-NEXT:    br label [[MERGE]]
 ; CHECK:       merge:
+; CHECK-NEXT:    [[V:%.*]] = load i32, ptr [[P:%.*]], align 4, !invariant.load [[META0]]
 ; CHECK-NEXT:    call void @use(i32 [[V]])
 ; CHECK-NEXT:    br i1 [[COND2:%.*]], label [[EXIT1:%.*]], label [[EXIT2:%.*]]
 ; CHECK:       exit1:
@@ -597,7 +597,6 @@ define i32 @sink_loop_header_to_latch(i32 %x, i32 %n) {
 ; CHECK-NEXT:    br label [[LOOP:%.*]]
 ; CHECK:       loop:
 ; CHECK-NEXT:    [[IV:%.*]] = phi i32 [ 0, [[ENTRY:%.*]] ], [ [[IV_NEXT:%.*]], [[LATCH:%.*]] ]
-; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[IV]], [[X:%.*]]
 ; CHECK-NEXT:    [[COND:%.*]] = icmp eq i32 [[IV]], 0
 ; CHECK-NEXT:    br i1 [[COND]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
 ; CHECK:       left:
@@ -605,6 +604,7 @@ define i32 @sink_loop_header_to_latch(i32 %x, i32 %n) {
 ; CHECK:       right:
 ; CHECK-NEXT:    br label [[LATCH]]
 ; CHECK:       latch:
+; CHECK-NEXT:    [[ADD:%.*]] = add i32 [[IV]], [[X:%.*]]
 ; CHECK-NEXT:    call void @use(i32 [[ADD]])
 ; CHECK-NEXT:    [[IV_NEXT]] = add nuw i32 [[IV]], 1
 ; CHECK-NEXT:    [[CMP:%.*]] = icmp ult i32 [[IV_NEXT]], [[N:%.*]]

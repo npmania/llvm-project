@@ -5579,27 +5579,15 @@ bool InstCombinerImpl::tryToSinkInstruction(Instruction *I,
                                             BasicBlock *DestBlock) {
   BasicBlock *SrcBlock = I->getParent();
 
-  // Cannot move control-flow-involving, volatile loads, vaarg, etc.
-  if (isa<PHINode>(I) || I->isEHPad() || I->mayThrow() || !I->willReturn() ||
-      I->isTerminator())
-    return false;
+  assert(!isa<PHINode>(I) && !isa<AllocaInst>(I) && !I->isEHPad() &&
+         !I->isTerminator() &&
+         !isa<CatchSwitchInst>(DestBlock->getTerminator()) &&
+         (!isa<CallInst>(I) || !cast<CallInst>(I)->isConvergent()) &&
+         "Expected sinkable instruction and destination");
 
-  // Do not sink static or dynamic alloca instructions. Static allocas must
-  // remain in the entry block, and dynamic allocas must not be sunk in between
-  // a stacksave / stackrestore pair, which would incorrectly shorten its
-  // lifetime.
-  if (isa<AllocaInst>(I))
+  // Cannot move volatile loads, vaarg, throwing, or non-willreturn calls.
+  if (I->mayThrow() || !I->willReturn())
     return false;
-
-  // Do not sink into catchswitch blocks.
-  if (isa<CatchSwitchInst>(DestBlock->getTerminator()))
-    return false;
-
-  // Do not sink convergent call instructions.
-  if (auto *CI = dyn_cast<CallInst>(I)) {
-    if (CI->isConvergent())
-      return false;
-  }
 
   // Unless we can prove that the memory write isn't visibile except on the
   // path we're sinking to, we must bail.
@@ -5799,6 +5787,91 @@ void InstCombinerImpl::tryToSinkInstructionDbgVariableRecords(
   }
 }
 
+/// Return true if UserParent is reached from I's block through a small closed
+/// acyclic region (at most MaxBlocks blocks and MaxScannedInsts scanned
+/// instructions) without intervening non-intrinsic calls.
+/// Acyclicity guarantees UserParent is not executed more frequently than
+/// I's block, while requiring a closed region bounds the search to small
+/// post-dominated hammocks and skipping non-intrinsic calls avoids extending
+/// operand live ranges across calls. Assumes
+/// DT.dominates(I->getParent(), UserParent).
+static bool isClosedAcyclicRegionBetween(const Instruction *I,
+                                         const BasicBlock *UserParent,
+                                         const DominatorTree &DT) {
+  const BasicBlock *BB = I->getParent();
+  constexpr unsigned MaxBlocks = 16;
+  static_assert(MaxBlocks <= 32, "ActiveMask assumes <= 32 blocks");
+  constexpr unsigned MaxScannedInsts = 64;
+
+  SmallVector<const BasicBlock *, MaxBlocks> Visited;
+  SmallVector<std::pair<unsigned, const_pred_iterator>, MaxBlocks> Stack;
+  uint32_t ActiveMask = 0;
+
+  Visited.push_back(UserParent);
+  ActiveMask |= 1u;
+  Stack.emplace_back(0u, pred_begin(UserParent));
+
+  while (!Stack.empty()) {
+    auto &[Idx, It] = Stack.back();
+    const BasicBlock *Cur = Visited[Idx];
+    if (It == pred_end(Cur)) {
+      ActiveMask &= ~(1u << Idx);
+      Stack.pop_back();
+      continue;
+    }
+    const BasicBlock *Pred = *It++;
+    if (Pred == BB)
+      continue;
+    auto VisIt = find(Visited, Pred);
+    if (VisIt != Visited.end()) {
+      unsigned PredIdx = std::distance(Visited.begin(), VisIt);
+      if (ActiveMask & (1u << PredIdx))
+        return false;
+      continue;
+    }
+    if (!DT.isReachableFromEntry(Pred))
+      continue;
+    if (Visited.size() >= MaxBlocks)
+      return false;
+    unsigned NewIdx = Visited.size();
+    Visited.push_back(Pred);
+    ActiveMask |= (1u << NewIdx);
+    Stack.emplace_back(NewIdx, pred_begin(Pred));
+  }
+
+  auto AllSuccsInRegion = [&](const BasicBlock *B) {
+    if (succ_empty(B))
+      return false;
+    for (const BasicBlock *Succ : successors(B))
+      if (!is_contained(Visited, Succ))
+        return false;
+    return true;
+  };
+  if (!AllSuccsInRegion(BB))
+    return false;
+  for (const BasicBlock *RegionBB : drop_begin(Visited))
+    if (!AllSuccsInRegion(RegionBB))
+      return false;
+
+  unsigned ScannedInsts = 0;
+  auto HasDisallowedCallOrExceedsBudget = [&](BasicBlock::const_iterator Begin,
+                                              BasicBlock::const_iterator End) {
+    for (const Instruction &Inst : make_range(Begin, End)) {
+      if (++ScannedInsts > MaxScannedInsts)
+        return true;
+      if (isa<CallBase>(Inst) && !isa<IntrinsicInst>(Inst))
+        return true;
+    }
+    return false;
+  };
+  if (HasDisallowedCallOrExceedsBudget(std::next(I->getIterator()), BB->end()))
+    return false;
+  for (const BasicBlock *RegionBB : drop_begin(Visited))
+    if (HasDisallowedCallOrExceedsBudget(RegionBB->begin(), RegionBB->end()))
+      return false;
+  return true;
+}
+
 bool InstCombinerImpl::run() {
   while (!Worklist.isEmpty()) {
     // Walk deferred instructions in reverse order, and push them to the
@@ -5838,9 +5911,17 @@ bool InstCombinerImpl::run() {
       if (!CLOpts.code_sinking)
         return std::nullopt;
 
+      // Cannot move control-flow-involving instructions or allocas. Static
+      // allocas must remain in the entry block, and dynamic allocas must not
+      // be sunk in between a stacksave / stackrestore pair.
+      if (isa<PHINode>(I) || isa<AllocaInst>(I) || I->isEHPad() ||
+          I->isTerminator())
+        return std::nullopt;
+
       BasicBlock *BB = I->getParent();
       BasicBlock *UserParent = nullptr;
       unsigned NumUsers = 0;
+      bool NeedsAcyclicCheck = false;
 
       for (Use &U : I->uses()) {
         User *User = U.getUser();
@@ -5876,19 +5957,30 @@ bool InstCombinerImpl::run() {
           if (UserParent == BB || !DT.isReachableFromEntry(UserParent))
             return std::nullopt;
 
+          assert(DT.dominates(BB, UserParent) && "Dominance relation broken?");
+
           auto *Term = UserParent->getTerminator();
-          // See if the user is one of our successors that has only one
-          // predecessor, so that we don't have to split the critical edge.
-          // Another option where we can sink is a block that ends with a
-          // terminator that does not pass control to other block (such as
-          // return or unreachable or resume). In this case:
-          //   - I dominates the User (by SSA form);
-          //   - the User will be executed at most once.
-          // So sinking I down to User is always profitable or neutral.
-          if (UserParent->getUniquePredecessor() != BB && !succ_empty(Term))
+          // Do not sink into catchswitch blocks or sink convergent calls.
+          if (isa<CatchSwitchInst>(Term))
+            return std::nullopt;
+          if (auto *CI = dyn_cast<CallInst>(I); CI && CI->isConvergent())
             return std::nullopt;
 
-          assert(DT.dominates(BB, UserParent) && "Dominance relation broken?");
+          // See if the user is one of our successors that has only one
+          // predecessor, so that we don't have to split the critical edge.
+          // Other options where we can sink are:
+          //   - a block whose terminator does not pass control to another
+          //     block (such as return, unreachable, or resume);
+          //   - a pure instruction (or invariant load) whose user block is
+          //     reached through a small closed acyclic region without
+          //     non-intrinsic calls.
+          if (UserParent->getUniquePredecessor() != BB && !succ_empty(Term)) {
+            if (I->mayHaveSideEffects() ||
+                (I->mayReadFromMemory() &&
+                 !I->hasMetadata(LLVMContext::MD_invariant_load)))
+              return std::nullopt;
+            NeedsAcyclicCheck = true;
+          }
         }
 
         NumUsers++;
@@ -5896,6 +5988,9 @@ bool InstCombinerImpl::run() {
 
       // No user or only has droppable users.
       if (!UserParent)
+        return std::nullopt;
+
+      if (NeedsAcyclicCheck && !isClosedAcyclicRegionBetween(I, UserParent, DT))
         return std::nullopt;
 
       return UserParent;

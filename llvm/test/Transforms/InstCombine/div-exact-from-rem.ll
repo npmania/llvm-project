@@ -220,7 +220,6 @@ define i32 @udiv_exact_check_on_shared_exit_unreachable(i32 %x, i32 %y, i1 %cond
 ; CHECK-LABEL: define i32 @udiv_exact_check_on_shared_exit_unreachable(
 ; CHECK-SAME: i32 [[X:%.*]], i32 [[Y:%.*]], i1 [[COND:%.*]]) {
 ; CHECK-NEXT:  [[ENTRY:.*]]:
-; CHECK-NEXT:    [[REM:%.*]] = urem i32 [[X]], [[Y]]
 ; CHECK-NEXT:    [[QUOT:%.*]] = udiv i32 [[X]], [[Y]]
 ; CHECK-NEXT:    br i1 [[COND]], label %[[MODIFY:.*]], label %[[EXIT:.*]]
 ; CHECK:       [[MODIFY]]:
@@ -228,6 +227,7 @@ define i32 @udiv_exact_check_on_shared_exit_unreachable(i32 %x, i32 %y, i1 %cond
 ; CHECK-NEXT:    br label %[[EXIT]]
 ; CHECK:       [[EXIT]]:
 ; CHECK-NEXT:    [[RESULT:%.*]] = phi i32 [ [[MODIFY_RESULT]], %[[MODIFY]] ], [ [[QUOT]], %[[ENTRY]] ]
+; CHECK-NEXT:    [[REM:%.*]] = urem i32 [[X]], [[Y]]
 ; CHECK-NEXT:    [[NOT_ZERO_NOT:%.*]] = icmp eq i32 [[REM]], 0
 ; CHECK-NEXT:    br i1 [[NOT_ZERO_NOT]], label %[[RETURN:.*]], label %[[UNREACHABLE:.*]]
 ; CHECK:       [[UNREACHABLE]]:
