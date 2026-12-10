@@ -154,6 +154,23 @@ void X86CmovConversionLegacy::getAnalysisUsage(AnalysisUsage &AU) const {
   AU.addPreserved<MachineRegisterClassInfoWrapperPass>();
 }
 
+static bool hasCallInHeaderOrLatch(const MachineLoop *Loop) {
+  auto HasCall = [](const MachineBasicBlock *MBB) {
+    return llvm::any_of(*MBB, [](const MachineInstr &MI) {
+      return MI.isCall() && !MI.isTerminator() && !MI.isPseudo();
+    });
+  };
+  const MachineBasicBlock *Header = Loop->getHeader();
+  if (HasCall(Header))
+    return true;
+  SmallVector<MachineBasicBlock *, 4> Latches;
+  Loop->getLoopLatches(Latches);
+  return !Latches.empty() &&
+         llvm::all_of(Latches, [&](const MachineBasicBlock *Latch) {
+           return Latch != Header && HasCall(Latch);
+         });
+}
+
 bool X86CmovConversionImpl::runOnMachineFunction(MachineFunction &MF) {
   STI = &MF.getSubtarget<X86Subtarget>();
   const X86Options &CLOpts = STI->getCLOpts();
@@ -246,6 +263,10 @@ bool X86CmovConversionImpl::runOnMachineFunction(MachineFunction &MF) {
     CmovGroups CmovInstGroups;
 
     if (!collectCmovCandidates(CurrLoop->getBlocks(), CmovInstGroups))
+      continue;
+
+    // Avoid optimizing loops with calls as callee cost is unknown.
+    if (hasCallInHeaderOrLatch(CurrLoop))
       continue;
 
     if (!checkForProfitableCmovCandidates(CurrLoop->getBlocks(),
